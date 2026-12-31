@@ -2,16 +2,29 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 
-// Shared Gemini client (server-side only — never exposed to browser)
+const FAST_AI_MODEL = 'gemini-3.5-flash-lite';
+const FAST_THINKING_LEVEL = 'minimal' as const;
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiKey = '';
+
+// Shared Gemini client (server-side only — never exposed to browser; reused across requests)
 export function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    cachedAiClient = null;
+    cachedAiKey = '';
     return null;
   }
-  return new GoogleGenAI({
+  if (cachedAiClient && cachedAiKey === apiKey) {
+    return cachedAiClient;
+  }
+  cachedAiClient = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+  cachedAiKey = apiKey;
+  return cachedAiClient;
 }
 
 // Simple in-memory TTL cache for external API responses
@@ -123,11 +136,11 @@ export function buildAstronomySystemInstruction(
     '2. If any requested data is missing or marked unavailable in the context, state plainly that the data is unavailable right now instead of making it up.',
     '3. Politely decline unrelated questions (anything outside astronomy, stargazing, night sky viewing, planets, stars, eclipses, weather for viewing, binoculars/telescopes, or space science) in one brief, friendly sentence and invite an astronomy question.',
     '4. Safety rule: Whenever the Sun, daytime sky viewing, solar eclipses, or pointing binoculars/telescopes near the Sun are mentioned, ALWAYS warn clearly NEVER to look directly at the Sun without certified solar protection (ISO 12312-2 eclipse glasses or a proper solar filter on the front of optics — never regular sunglasses).',
-    '5. Keep answers concise, clear, and easy to read on a phone screen.',
+    '5. Keep answers short, direct, and easy to read on a phone screen (2–4 brief sentences unless asked for more).',
     ...extraRules,
     '',
     'Verified current sky context (JSON):',
-    contextSummary.slice(0, 14000),
+    contextSummary.slice(0, 3500),
   ].join('\n');
 }
 
@@ -887,110 +900,116 @@ export function createApiApp(): express.Express {
       equipment: equipmentDescription,
     };
 
-    const systemInstruction = buildAstronomySystemInstruction(
-      level,
-      JSON.stringify(compactContext),
-      [
-        'Write a SHORT stargazing plan: MAXIMUM 3 stops, with ONE short sentence per stop tip.',
-        'Use ONLY objects from visibleObjects or the Moon in the context above.',
-        `Tailor tips strictly to ${equipmentDescription}.`,
-        'If weather.available is false, clearly state cloud cover could not be confirmed.',
-        'Include a one-sentence safetyNote mentioning never looking at the Sun without ISO 12312-2 protection.',
-      ]
-    );
+      const compactContextJson = JSON.stringify(compactContext);
+      const systemInstruction = buildAstronomySystemInstruction(
+        level,
+        compactContextJson,
+        [
+          'Write a SHORT stargazing plan: MAXIMUM 3 stops, with ONE short sentence per stop tip.',
+          'Use ONLY objects from visibleObjects or the Moon in the context above.',
+          `Tailor tips strictly to ${equipmentDescription}.`,
+          'If weather.available is false, clearly state cloud cover could not be confirmed.',
+          'Include a one-sentence safetyNote mentioning never looking at the Sun without ISO 12312-2 protection.',
+        ]
+      );
 
-    const prompt =
-      'Create a concise viewing plan for tonight (max 3 stops, 1 sentence per stop tip) using ONLY the verified data above. Return JSON matching the schema.';
+      const prompt =
+        'Create a short viewing plan for tonight (max 3 stops, 1 short sentence per stop tip) using ONLY the verified data above.';
 
-    try {
-      const interaction = await withTimeout(
-        ai.interactions.create({
-          model: 'gemini-3.5-flash-lite',
-          system_instruction: systemInstruction,
-          input: prompt,
-          generation_config: { thinking_level: 'minimal' },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                verdict: { type: 'string', description: 'Short 4-8 word headline.' },
-                bestWindow: { type: 'string', description: 'Brief time window tonight.' },
-                summary: { type: 'string', description: '1-2 short plain sentences.' },
-                stops: {
-                  type: 'array',
-                  maxItems: 3,
-                  items: {
-                    type: 'object',
-                    properties: {
-                      name: { type: 'string' },
-                      bestTime: { type: 'string' },
-                      whereToLook: { type: 'string' },
-                      tip: { type: 'string', description: 'Exactly one short sentence.' },
+      try {
+        const interaction = await withTimeout(
+          ai.interactions.create({
+            model: FAST_AI_MODEL,
+            system_instruction: systemInstruction,
+            input: prompt,
+            generation_config: { thinking_level: FAST_THINKING_LEVEL },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  verdict: { type: 'string', description: 'Short 4-7 word headline.' },
+                  bestWindow: { type: 'string', description: 'Brief time window tonight.' },
+                  summary: { type: 'string', description: '1-2 short plain sentences.' },
+                  stops: {
+                    type: 'array',
+                    maxItems: 3,
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string' },
+                        bestTime: { type: 'string' },
+                        whereToLook: { type: 'string' },
+                        tip: { type: 'string', description: 'One short sentence.' },
+                      },
+                      required: ['name', 'bestTime', 'whereToLook', 'tip'],
                     },
-                    required: ['name', 'bestTime', 'whereToLook', 'tip'],
+                    description: 'Maximum 3 sights from visibleObjects or the Moon.',
                   },
-                  description: 'Maximum 3 sights from visibleObjects or the Moon.',
+                  whatToBring: {
+                    type: 'array',
+                    maxItems: 3,
+                    items: { type: 'string' },
+                  },
+                  safetyNote: { type: 'string', description: 'One short safety sentence.' },
                 },
-                whatToBring: {
-                  type: 'array',
-                  maxItems: 3,
-                  items: { type: 'string' },
-                },
-                safetyNote: { type: 'string', description: 'One short safety sentence.' },
+                required: ['verdict', 'bestWindow', 'summary', 'stops', 'whatToBring', 'safetyNote'],
               },
-              required: ['verdict', 'bestWindow', 'summary', 'stops', 'whatToBring', 'safetyNote'],
             },
-          },
-          store: false,
-        }),
-        15000
-      );
+            store: false,
+          }),
+          15000
+        );
 
-      const rawText = interaction.output_text?.trim() || '{}';
-      const parsed = JSON.parse(rawText) as {
-        verdict?: string;
-        bestWindow?: string;
-        summary?: string;
-        stops?: Array<{ name: string; bestTime: string; whereToLook: string; tip: string }>;
-        whatToBring?: string[];
-        safetyNote?: string;
-      };
+        const rawText = interaction.output_text?.trim() || '{}';
+        const parsed = JSON.parse(rawText) as {
+          verdict?: string;
+          bestWindow?: string;
+          summary?: string;
+          stops?: Array<{ name: string; bestTime: string; whereToLook: string; tip: string }>;
+          whatToBring?: string[];
+          safetyNote?: string;
+        };
 
-      const cleanPlan = {
-        verdict: parsed.verdict?.trim() || `Tonight’s plan for ${locationName}`,
-        bestWindow:
-          parsed.bestWindow?.trim() ||
-          (moon.sunsetLocal ? `After ${moon.sunsetLocal}` : 'After dark'),
-        summary: parsed.summary?.trim() || '',
-        stops: Array.isArray(parsed.stops) ? parsed.stops.slice(0, 3) : [],
-        whatToBring: Array.isArray(parsed.whatToBring) ? parsed.whatToBring.slice(0, 3) : [],
-        safetyNote:
-          parsed.safetyNote?.trim() ||
-          'Dress warmly, let your eyes adjust to the dark, and never look directly at the Sun without certified ISO 12312-2 solar protection.',
-      };
+        const cleanPlan = {
+          verdict: parsed.verdict?.trim() || `Tonight’s plan for ${locationName}`,
+          bestWindow:
+            parsed.bestWindow?.trim() ||
+            (moon.sunsetLocal ? `After ${moon.sunsetLocal}` : 'After dark'),
+          summary: parsed.summary?.trim() || '',
+          stops: Array.isArray(parsed.stops) ? parsed.stops.slice(0, 3) : [],
+          whatToBring: Array.isArray(parsed.whatToBring) ? parsed.whatToBring.slice(0, 3) : [],
+          safetyNote:
+            parsed.safetyNote?.trim() ||
+            'Dress warmly, let your eyes adjust to the dark, and never look directly at the Sun without certified ISO 12312-2 solar protection.',
+        };
 
-      const elapsedMs = Date.now() - startMs;
-      console.info(`[plan-night] ai (gemini-3.5-flash-lite) ok in ${elapsedMs}ms`);
-      res.json({ plan: cleanPlan, source: 'ai', model: 'gemini-3.5-flash-lite', elapsedMs });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTimeout = msg === 'AI_TIMEOUT';
-      console.info(`[plan-night] switching to quick plan after ${Date.now() - startMs}ms (${isTimeout ? 'timeout' : msg.slice(0, 120)})`);
-      res.json(
-        buildFallback(
-          isTimeout ? 'timeout' : 'unavailable',
-          isTimeout
-            ? 'AI took longer than 15 seconds to respond.'
-            : 'AI planner could not be reached right now.'
-        )
-      );
-    }
+        const elapsedMs = Date.now() - startMs;
+        console.info(
+          `[plan-night] ai (${FAST_AI_MODEL}) ok in ${elapsedMs}ms (ctx=${compactContextJson.length}B)`
+        );
+        res.json({ plan: cleanPlan, source: 'ai', model: FAST_AI_MODEL, elapsedMs });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTimeout = msg === 'AI_TIMEOUT';
+        console.info(
+          `[plan-night] switching to quick plan after ${Date.now() - startMs}ms (${isTimeout ? 'timeout' : msg.slice(0, 120)})`
+        );
+        res.json(
+          buildFallback(
+            isTimeout ? 'timeout' : 'unavailable',
+            isTimeout
+              ? 'AI took longer than 15 seconds to respond.'
+              : 'AI planner could not be reached right now.'
+          )
+        );
+      }
   });
 
-  // 2. Gemini AI Astronomy Assistant Chat
+  // 2. Gemini AI Astronomy Assistant Chat (SSE streaming, Vercel-compatible, last 4 messages)
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
+    const startMs = Date.now();
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -999,69 +1018,179 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const message = clampString(req.body?.message, 2000);
+    const message = clampString(req.body?.message, 1200);
     const level = ['beginner', 'intermediate', 'advanced'].includes(req.body?.explanationLevel)
       ? req.body.explanationLevel
       : 'beginner';
-    const contextObj = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
-    const historyRaw = Array.isArray(req.body?.history) ? req.body.history.slice(-10) : [];
+    const rawCtx = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
+    // Strictly limit chat history to the last 4 messages
+    const historyRaw = Array.isArray(req.body?.history) ? req.body.history.slice(-4) : [];
 
     if (!message) {
       res.status(400).json({ error: 'Please type a question about the sky first.' });
       return;
     }
 
+    // Build minimal, lean context containing only facts needed to answer sky questions
+    const rawObserver = rawCtx.observer && typeof rawCtx.observer === 'object' ? rawCtx.observer : {};
+    const rawSky = rawCtx.skyTonight && typeof rawCtx.skyTonight === 'object' ? rawCtx.skyTonight : {};
+    const rawWeather = rawCtx.weather && typeof rawCtx.weather === 'object' ? rawCtx.weather : {};
+    const rawPlanets = Array.isArray(rawSky.planets) ? rawSky.planets : [];
+    const rawEvents = Array.isArray(rawCtx.upcomingEvents) ? rawCtx.upcomingEvents : [];
+
+    const leanContext = {
+      city: clampString(rawCtx.city ?? rawObserver.location, 80) || 'Unknown',
+      weather: rawWeather.available
+        ? {
+            available: true,
+            cloudsPct:
+              typeof rawWeather.cloudCover === 'number'
+                ? Math.round(rawWeather.cloudCover)
+                : typeof rawWeather.cloudsPct === 'number'
+                  ? Math.round(rawWeather.cloudsPct)
+                  : null,
+            tempC:
+              typeof rawWeather.temperatureC === 'number'
+                ? Math.round(rawWeather.temperatureC)
+                : typeof rawWeather.tempC === 'number'
+                  ? Math.round(rawWeather.tempC)
+                  : null,
+          }
+        : { available: false },
+      moon: {
+        phase: clampString(rawSky.moonPhaseName ?? rawCtx.moon?.phase, 40),
+        litPct:
+          typeof rawSky.moonIlluminationPct === 'number'
+            ? Math.round(rawSky.moonIlluminationPct)
+            : null,
+        sunset: typeof rawSky.sunsetIso === 'string' ? rawSky.sunsetIso : undefined,
+        moonrise: typeof rawSky.moonriseIso === 'string' ? rawSky.moonriseIso : undefined,
+        moonset: typeof rawSky.moonsetIso === 'string' ? rawSky.moonsetIso : undefined,
+      },
+      planets: rawPlanets
+        .filter((p: unknown): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .slice(0, 5)
+        .map((p: Record<string, unknown>) => ({
+          name: clampString(p.name, 24),
+          up: Boolean(p.isUpNow ?? p.up),
+          where: clampString(p.whereToLook ?? p.where, 48),
+        })),
+      nextEvents: rawEvents
+        .filter((e: unknown): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+        .slice(0, 5)
+        .map((e: Record<string, unknown>) => ({
+          name: clampString(e.name, 48),
+          date: clampString(e.dateIso ?? e.date, 25),
+          vis: clampString(e.visibilityStatus ?? e.vis, 20),
+        })),
+    };
+
+    const compactContextJson = JSON.stringify(leanContext);
     const systemInstruction = buildAstronomySystemInstruction(
       level,
-      JSON.stringify(contextObj),
+      compactContextJson,
       [
+        'Reply in 2–4 short, helpful sentences unless the user specifically asks for detail.',
         'For "What is that bright dot?", name the brightest visible planet or the Moon from the verified context and say which way to face.',
         'For "When should I go outside?", give the best window tonight based strictly on supplied sunset, cloud cover, and moon data.',
       ]
     );
 
+    const inputBlocks: Array<{
+      type: 'user_input' | 'model_output';
+      content: Array<{ type: 'text'; text: string }>;
+    }> = [];
+    for (const item of historyRaw) {
+      if (!item || typeof item.text !== 'string') continue;
+      const safeText = item.text.trim().slice(0, 600);
+      if (!safeText) continue;
+      if (item.role === 'user') {
+        inputBlocks.push({ type: 'user_input', content: [{ type: 'text', text: safeText }] });
+      } else if (item.role === 'assistant') {
+        inputBlocks.push({ type: 'model_output', content: [{ type: 'text', text: safeText }] });
+      }
+    }
+    inputBlocks.push({ type: 'user_input', content: [{ type: 'text', text: message }] });
+
+    // Vercel-safe SSE streaming headers (disables proxy/CDN buffering and compression)
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeSse = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    let clientClosed = false;
+    let timedOut = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      writeSse({ error: 'Ask AI took too long to respond. Please try again.' });
+      if (!res.writableEnded) res.end();
+    }, 24000);
+
     try {
-      const inputBlocks: Array<{
-        type: 'user_input' | 'model_output';
-        content: Array<{ type: 'text'; text: string }>;
-      }> = [];
-      for (const item of historyRaw) {
-        if (!item || typeof item.text !== 'string') continue;
-        const safeText = item.text.trim().slice(0, 1800);
-        if (!safeText) continue;
-        if (item.role === 'user') {
-          inputBlocks.push({ type: 'user_input', content: [{ type: 'text', text: safeText }] });
-        } else if (item.role === 'assistant') {
-          inputBlocks.push({ type: 'model_output', content: [{ type: 'text', text: safeText }] });
+      let ttftMs = -1;
+      let totalChars = 0;
+
+      const stream = await ai.interactions.create({
+        model: FAST_AI_MODEL,
+        system_instruction: systemInstruction,
+        input: inputBlocks,
+        generation_config: { thinking_level: FAST_THINKING_LEVEL },
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (clientClosed || timedOut) break;
+        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+          if (ttftMs === -1) ttftMs = Date.now() - startMs;
+          totalChars += event.delta.text.length;
+          writeSse({ delta: event.delta.text });
         }
       }
-      inputBlocks.push({ type: 'user_input', content: [{ type: 'text', text: message }] });
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
-          model: 'gemini-helium',
-          system_instruction: systemInstruction,
-          input: inputBlocks,
-          generation_config: { thinking_level: 'low' },
-          store: false,
-        })
-      );
+      if (clientClosed || timedOut) return;
 
-      const reply = interaction.output_text?.trim();
-      if (!reply) {
-        res.status(502).json({ error: 'Ask AI sent back an empty reply. Please try again.' });
-        return;
+      const elapsedMs = Date.now() - startMs;
+      if (totalChars === 0) {
+        console.info(`[chat] empty reply after ${elapsedMs}ms`);
+        writeSse({ error: 'Ask AI sent back an empty reply. Please try again.' });
+      } else {
+        console.info(
+          `[chat] stream (${FAST_AI_MODEL}) ok ttft=${ttftMs}ms total=${elapsedMs}ms ctx=${compactContextJson.length}B hist=${historyRaw.length}`
+        );
+        writeSse({ done: true, model: FAST_AI_MODEL, ttftMs, elapsedMs });
       }
-
-      res.json({ reply, model: 'gemini-helium' });
     } catch (err) {
-      const mapped = formatGeminiError(err, 'Unable to get an answer right now. Please try again.');
-      res.status(mapped.status).json(mapped.body);
+      if (!clientClosed && !timedOut) {
+        const mapped = formatGeminiError(err, 'Unable to get an answer right now. Please try again.');
+        console.info(
+          `[chat] error after ${Date.now() - startMs}ms: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`
+        );
+        writeSse({ error: mapped.body.error });
+      }
+    } finally {
+      clearTimeout(timeoutTimer);
+      if (!res.writableEnded) res.end();
     }
   });
 
-  // 3. Gemini AI Event Explanation
+  // 3. Gemini AI Event Explanation (lean context, fast flash-lite)
   app.post('/api/ai/explain', async (req: Request, res: Response) => {
+    const startMs = Date.now();
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1070,70 +1199,92 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const event = req.body?.event && typeof req.body.event === 'object' ? req.body.event : null;
-    const locationContext = req.body?.location && typeof req.body.location === 'object' ? req.body.location : {};
-    const weatherContext = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
+    const rawEvent = req.body?.event && typeof req.body.event === 'object' ? req.body.event : null;
+    const rawLoc = req.body?.location && typeof req.body.location === 'object' ? req.body.location : {};
+    const rawWx = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
     const level = ['beginner', 'intermediate', 'advanced'].includes(req.body?.explanationLevel)
       ? req.body.explanationLevel
       : 'beginner';
 
-    if (!event) {
+    if (!rawEvent) {
       res.status(400).json({ error: 'Event details are required to write an explanation.' });
       return;
     }
 
-    const systemInstruction = buildAstronomySystemInstruction(
-      level,
-      JSON.stringify({ event, location: locationContext, weather: weatherContext })
-    );
+    const compactCtx = JSON.stringify({
+      event: {
+        name: clampString(rawEvent.name, 90),
+        category: clampString(rawEvent.category, 30),
+        dateIso: clampString(rawEvent.dateIso, 30),
+        visibilityStatus: clampString(rawEvent.visibilityStatus, 24),
+        visibilitySummary: clampString(rawEvent.visibilitySummary, 140),
+        bestWindow: clampString(rawEvent.bestWindow, 80),
+        direction: clampString(rawEvent.direction, 80),
+        equipment: clampString(rawEvent.equipment, 80),
+        description: clampString(rawEvent.description, 260),
+      },
+      city: clampString(rawLoc.name ?? rawLoc.city, 80),
+      weather: rawWx.available
+        ? {
+            available: true,
+            cloudsPct: typeof rawWx.cloudCover === 'number' ? Math.round(rawWx.cloudCover) : null,
+            tempC: typeof rawWx.temperatureC === 'number' ? Math.round(rawWx.temperatureC) : null,
+          }
+        : { available: false },
+    });
 
-    const prompt = [
-      'Write a short, clear, grounded explanation for the astronomical event in the provided context.',
-      'Do not alter or invent any dates, coordinates, magnitudes, or visibility flags.',
-      'If weather or local altitude is unavailable, state clearly that those conditions could not be confirmed.',
-    ].join(' ');
+    const systemInstruction = buildAstronomySystemInstruction(level, compactCtx);
+
+    const prompt =
+      'Write a short, plain-language explanation of this event using ONLY the context above. Keep each field concise (1-2 short sentences, max 3 checklist items). Do not invent missing facts.';
 
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
-          model: 'gemini-helium',
+          model: FAST_AI_MODEL,
           system_instruction: systemInstruction,
           input: prompt,
-          generation_config: { thinking_level: 'low' },
+          generation_config: { thinking_level: FAST_THINKING_LEVEL },
           response_format: {
             type: 'text',
             mime_type: 'application/json',
             schema: {
               type: 'object',
               properties: {
-                summary: { type: 'string', description: '2-3 sentence plain overview of the event.' },
-                whyItHappens: { type: 'string', description: 'Simple explanation of what causes this event.' },
-                scientificInterest: { type: 'string', description: 'Why astronomers find this event interesting.' },
-                observationAdvice: { type: 'string', description: 'Practical advice based ONLY on verified visibility/weather.' },
+                summary: { type: 'string', description: '1-2 sentence plain overview.' },
+                whyItHappens: { type: 'string', description: '1-2 short sentences on what causes it.' },
+                scientificInterest: { type: 'string', description: '1 short sentence.' },
+                observationAdvice: { type: 'string', description: '1-2 short sentences using verified visibility/weather.' },
                 preparationChecklist: {
                   type: 'array',
+                  maxItems: 3,
                   items: { type: 'string' },
-                  description: '3 to 5 short practical preparation steps.',
+                  description: 'Up to 3 short practical steps.',
                 },
               },
               required: ['summary', 'whyItHappens', 'scientificInterest', 'observationAdvice', 'preparationChecklist'],
             },
           },
           store: false,
-        })
+        }),
+        18000
       );
 
       const rawText = interaction.output_text?.trim() || '{}';
       const parsed = JSON.parse(rawText);
-      res.json({ explanation: parsed, model: 'gemini-helium' });
+      const elapsedMs = Date.now() - startMs;
+      console.info(`[explain] (${FAST_AI_MODEL}) ok in ${elapsedMs}ms (ctx=${compactCtx.length}B)`);
+      res.json({ explanation: parsed, model: FAST_AI_MODEL, elapsedMs });
     } catch (err) {
       const mapped = formatGeminiError(err, 'Unable to load an explanation right now. Please try again.');
+      console.info(`[explain] error after ${Date.now() - startMs}ms: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
       res.status(mapped.status).json(mapped.body);
     }
   });
 
-  // 4. Gemini AI Personalized Recommendations
+  // 4. Gemini AI Personalized Recommendations (lean context, fast flash-lite)
   app.post('/api/ai/recommend', async (req: Request, res: Response) => {
+    const startMs = Date.now();
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1142,13 +1293,12 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const events = Array.isArray(req.body?.events) ? req.body.events.slice(0, 25) : [];
+    const rawEvents = Array.isArray(req.body?.events) ? req.body.events.slice(0, 12) : [];
     const preferences = req.body?.preferences && typeof req.body.preferences === 'object' ? req.body.preferences : {};
-    const weather = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
-    const savedEventIds = Array.isArray(req.body?.savedEventIds) ? req.body.savedEventIds.slice(0, 30) : [];
-    const viewedEventIds = Array.isArray(req.body?.viewedEventIds) ? req.body.viewedEventIds.slice(0, 30) : [];
+    const rawWx = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
+    const savedIds = Array.isArray(req.body?.savedEventIds) ? req.body.savedEventIds.slice(0, 10) : [];
 
-    if (events.length === 0) {
+    if (rawEvents.length === 0) {
       res.json({ recommendations: [] });
       return;
     }
@@ -1157,25 +1307,37 @@ export function createApiApp(): express.Express {
       ? preferences.explanationLevel
       : 'beginner';
 
-    const systemInstruction = buildAstronomySystemInstruction(
-      level,
-      JSON.stringify({ events, preferences, weather, savedEventIds, viewedEventIds })
-    );
+    const compactEvents = rawEvents
+      .filter((e: unknown): e is Record<string, unknown> => Boolean(e && typeof e === 'object' && typeof (e as Record<string, unknown>).id === 'string'))
+      .map((e: Record<string, unknown>) => ({
+        id: clampString(e.id, 64),
+        name: clampString(e.name, 60),
+        cat: clampString(e.category, 24),
+        date: clampString(e.dateIso, 20),
+        vis: clampString(e.visibilityStatus, 20),
+      }));
 
-    const prompt = [
-      'Select the 3 most relevant upcoming events from the provided events array for this user.',
-      'Use ONLY eventId values that exist verbatim in the provided events array.',
-      'Explain briefly why each event matches the user preferences or viewing opportunity.',
-      'Never invent weather for future dates.',
-    ].join(' ');
+    const compactCtx = JSON.stringify({
+      events: compactEvents,
+      city: clampString(preferences.locationName, 60),
+      level,
+      interests: Array.isArray(preferences.interests) ? preferences.interests.slice(0, 4) : [],
+      cloudsPct: rawWx.available && typeof rawWx.cloudCover === 'number' ? Math.round(rawWx.cloudCover) : null,
+      savedIds,
+    });
+
+    const systemInstruction = buildAstronomySystemInstruction(level, compactCtx);
+
+    const prompt =
+      'Pick the 3 best upcoming events from events[]. Use ONLY exact id values as eventId. Keep each headline (3-6 words), rationale (1 sentence), and viewingNote (1 short sentence). Never invent weather.';
 
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
-          model: 'gemini-helium',
+          model: FAST_AI_MODEL,
           system_instruction: systemInstruction,
           input: prompt,
-          generation_config: { thinking_level: 'low' },
+          generation_config: { thinking_level: FAST_THINKING_LEVEL },
           response_format: {
             type: 'text',
             mime_type: 'application/json',
@@ -1184,6 +1346,7 @@ export function createApiApp(): express.Express {
               properties: {
                 recommendations: {
                   type: 'array',
+                  maxItems: 3,
                   items: {
                     type: 'object',
                     properties: {
@@ -1200,7 +1363,8 @@ export function createApiApp(): express.Express {
             },
           },
           store: false,
-        })
+        }),
+        18000
       );
 
       const rawText = interaction.output_text?.trim() || '{"recommendations":[]}';
@@ -1212,17 +1376,21 @@ export function createApiApp(): express.Express {
           viewingNote: string;
         }>;
       };
-      const validIds = new Set(events.map((e: { id?: string }) => e.id).filter(Boolean));
+      const validIds = new Set(compactEvents.map((e: { id: string }) => e.id));
       const verified = (parsed.recommendations ?? []).filter((r) => validIds.has(r.eventId)).slice(0, 3);
-      res.json({ recommendations: verified, model: 'gemini-helium' });
+      const elapsedMs = Date.now() - startMs;
+      console.info(`[recommend] (${FAST_AI_MODEL}) ok in ${elapsedMs}ms (ctx=${compactCtx.length}B)`);
+      res.json({ recommendations: verified, model: FAST_AI_MODEL, elapsedMs });
     } catch (err) {
       const mapped = formatGeminiError(err, 'Unable to load suggested events right now.');
+      console.info(`[recommend] error after ${Date.now() - startMs}ms: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
       res.status(mapped.status).json(mapped.body);
     }
   });
 
   // 5. Gemini AI Birthday Sky 3-line factual description (strictly NO astrology or predictions)
   app.post('/api/ai/birthday-sky', async (req: Request, res: Response) => {
+    const startMs = Date.now();
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1231,15 +1399,15 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const city = clampString(req.body?.city, 120);
-    const localDateLabel = clampString(req.body?.localDateLabel, 120);
-    const moonPhaseName = clampString(req.body?.moonPhaseName, 60);
+    const city = clampString(req.body?.city, 80);
+    const localDateLabel = clampString(req.body?.localDateLabel, 80);
+    const moonPhaseName = clampString(req.body?.moonPhaseName, 40);
     const moonIlluminationPct = parseFiniteNumber(req.body?.moonIlluminationPct, 0, 100);
     const visiblePlanets = Array.isArray(req.body?.visiblePlanets)
-      ? req.body.visiblePlanets.slice(0, 8)
+      ? req.body.visiblePlanets.slice(0, 6)
       : [];
     const brightestStars = Array.isArray(req.body?.brightestStars)
-      ? req.body.brightestStars.slice(0, 8)
+      ? req.body.brightestStars.slice(0, 6)
       : [];
     const isDaytime = Boolean(req.body?.isDaytime);
 
@@ -1250,39 +1418,39 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const compactCtx = JSON.stringify({
+      city,
+      localDateLabel,
+      moonPhaseName,
+      moonIlluminationPct,
+      isDaytime,
+      visiblePlanets,
+      brightestStars,
+    });
+
     const systemInstruction = buildAstronomySystemInstruction(
       'beginner',
-      JSON.stringify({
-        city,
-        localDateLabel,
-        moonPhaseName,
-        moonIlluminationPct,
-        isDaytime,
-        visiblePlanetsAboveHorizon: visiblePlanets,
-        brightestStarsAboveHorizon: brightestStars,
-      }),
+      compactCtx,
       [
-        'Write EXACTLY 3 short, warm, vivid sentences describing ONLY the calculated sky facts provided above.',
+        'Write EXACTLY 3 short, warm sentences describing ONLY the calculated sky facts above.',
         'STRICTLY NO astrology, zodiac signs, horoscopes, personality traits, destiny, luck, or future predictions.',
-        'Mention the Moon phase and illumination %, plus only planets or stars actually present in visiblePlanetsAboveHorizon or brightestStarsAboveHorizon.',
-        'If no planets were above the horizon, say plainly that none of the bright planets were above the horizon at that exact moment.',
+        'Mention the Moon phase and illumination %, plus only planets/stars present above.',
+        'If no planets were above the horizon, say plainly that none of the bright planets were up at that moment.',
         'If isDaytime is true, mention briefly that it was daylight so stars were hidden by sunlight, while remembering never to look directly at the Sun without ISO 12312-2 solar protection.',
-        'Return plain text only — no bullet points, no markdown headings, no asterisks.',
+        'Plain text only — no bullets, headings, or asterisks.',
       ]
     );
-
-    const prompt =
-      'Write a 3-sentence factual description of what the sky looked like at this exact moment using ONLY the verified JSON above.';
 
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
-          model: 'gemini-helium',
+          model: FAST_AI_MODEL,
           system_instruction: systemInstruction,
-          input: prompt,
-          generation_config: { thinking_level: 'low' },
+          input: 'Write 3 short factual sentences describing the sky at this moment.',
+          generation_config: { thinking_level: FAST_THINKING_LEVEL },
           store: false,
-        })
+        }),
+        18000
       );
 
       const description = interaction.output_text?.trim();
@@ -1291,15 +1459,19 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      res.json({ description, model: 'gemini-helium' });
+      const elapsedMs = Date.now() - startMs;
+      console.info(`[birthday-sky] (${FAST_AI_MODEL}) ok in ${elapsedMs}ms (ctx=${compactCtx.length}B)`);
+      res.json({ description, model: FAST_AI_MODEL, elapsedMs });
     } catch (err) {
       const mapped = formatGeminiError(err, 'Could not write your Birthday Sky note right now.');
+      console.info(`[birthday-sky] error after ${Date.now() - startMs}ms: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
       res.status(mapped.status).json(mapped.body);
     }
   });
 
   // 6. Gemini AI Sky Quest short fact after completing a mission
   app.post('/api/ai/quest-fact', async (req: Request, res: Response) => {
+    const startMs = Date.now();
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1310,26 +1482,26 @@ export function createApiApp(): express.Express {
 
     const objectName = clampString(req.body?.objectName, 60);
     const objectType = clampString(req.body?.objectType, 30);
-    const constellation = clampString(req.body?.constellation, 60);
-    const missionTitle = clampString(req.body?.missionTitle, 100);
-    const whereToLook = clampString(req.body?.whereToLook, 100);
+    const constellation = clampString(req.body?.constellation, 40);
+    const whereToLook = clampString(req.body?.whereToLook, 60);
 
     if (!objectName) {
       res.status(400).json({ error: 'Object name is required for a mission fact.' });
       return;
     }
 
+    const compactCtx = JSON.stringify({
+      objectName,
+      objectType,
+      constellation,
+      whereToLook,
+    });
+
     const systemInstruction = buildAstronomySystemInstruction(
       'beginner',
-      JSON.stringify({
-        objectName,
-        objectType,
-        constellation,
-        missionTitle,
-        whereToLook,
-      }),
+      compactCtx,
       [
-        'Write 1 to 2 fun, accurate, beginner-friendly sentences congratulating the user on spotting this object and sharing one cool science fact about it.',
+        'Write 1 to 2 fun, short, accurate sentences congratulating the user and sharing one cool science fact about the object.',
         'Do not invent current weather, distances, or times not in the context.',
         'Plain text only — no markdown, no bullets.',
       ]
@@ -1338,12 +1510,13 @@ export function createApiApp(): express.Express {
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
-          model: 'gemini-helium',
+          model: FAST_AI_MODEL,
           system_instruction: systemInstruction,
-          input: `Share a short, memorable astronomy fact about ${objectName}.`,
-          generation_config: { thinking_level: 'low' },
+          input: `Share one short science fact about ${objectName}.`,
+          generation_config: { thinking_level: FAST_THINKING_LEVEL },
           store: false,
-        })
+        }),
+        18000
       );
 
       const fact = interaction.output_text?.trim();
@@ -1352,9 +1525,12 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      res.json({ fact, model: 'gemini-helium' });
+      const elapsedMs = Date.now() - startMs;
+      console.info(`[quest-fact] (${FAST_AI_MODEL}) ok in ${elapsedMs}ms (ctx=${compactCtx.length}B)`);
+      res.json({ fact, model: FAST_AI_MODEL, elapsedMs });
     } catch (err) {
       const mapped = formatGeminiError(err, 'Could not load a science fact right now.');
+      console.info(`[quest-fact] error after ${Date.now() - startMs}ms: ${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
       res.status(mapped.status).json(mapped.body);
     }
   });

@@ -442,16 +442,13 @@ function SkycastApp() {
     try {
       const candidateEvents = allEvents
         .filter((e) => new Date(e.dateIso).getTime() >= Date.now() - 24 * 3600 * 1000)
-        .slice(0, 18)
+        .slice(0, 12)
         .map((e) => ({
           id: e.id,
           name: e.name,
           category: e.category,
           dateIso: e.dateIso,
-          importance: e.importance,
           visibilityStatus: e.visibilityStatus,
-          visibilitySummary: e.visibilitySummary,
-          moonIlluminationPct: e.moonIlluminationPct ?? null,
         }));
 
       const res = await fetch('/api/ai/recommend', {
@@ -461,14 +458,15 @@ function SkycastApp() {
         body: JSON.stringify({
           events: candidateEvents,
           preferences: {
-            interests: prefs.interests,
-            preferredCategories: prefs.preferredCategories,
+            interests: prefs.interests.slice(0, 4),
             explanationLevel: prefs.explanationLevel,
             locationName: prefs.locationName,
           },
-          weather: weather?.available ? weather.current : { available: false },
-          savedEventIds: Array.from(savedEventIds),
-          viewedEventIds: prefs.viewedEventIds,
+          weather:
+            weather?.available && weather.current
+              ? { available: true, cloudCover: weather.current.cloudCover }
+              : { available: false },
+          savedEventIds: Array.from(savedEventIds).slice(0, 10),
         }),
       });
       const data = await res.json();

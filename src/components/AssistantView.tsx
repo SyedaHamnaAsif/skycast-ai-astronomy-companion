@@ -83,12 +83,18 @@ export function AssistantView({
     }
     if (loading) return;
 
+    const historySnapshot = messages.slice(-4).map((m) => ({
+      role: m.role,
+      text: m.text.slice(0, 600),
+    }));
+
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       text: trimmed,
       timestampIso: new Date().toISOString(),
     };
+    const assistantMsgId = `a-${Date.now() + 1}`;
 
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
@@ -96,41 +102,43 @@ export function AssistantView({
     setSlowResponse(false);
     setError(null);
 
-    const slowTimer = window.setTimeout(() => setSlowResponse(true), 7000);
+    const slowTimer = window.setTimeout(() => setSlowResponse(true), 6000);
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 25000);
 
+    let streamedText = '';
+    let bubbleAdded = false;
+
     try {
+      // Minimal context: only what's needed to answer tonight's sky questions
       const contextPayload = {
-        observer: {
-          name: prefs.displayName,
-          location: prefs.locationName,
-          latitude: prefs.latitude,
-          longitude: prefs.longitude,
-          timezone: prefs.timezone,
-          interests: prefs.interests,
-          preferredCategories: prefs.preferredCategories,
-          explanationLevel: prefs.explanationLevel,
-        },
+        city: prefs.locationName,
         skyTonight: {
           moonPhaseName: skyTonight.moonPhaseName,
           moonIlluminationPct: skyTonight.moonIlluminationPct,
-          sunriseIso: skyTonight.sunriseIso,
           sunsetIso: skyTonight.sunsetIso,
           moonriseIso: skyTonight.moonriseIso,
           moonsetIso: skyTonight.moonsetIso,
-          planets: skyTonight.visiblePlanets,
+          planets: skyTonight.visiblePlanets.slice(0, 5).map((p) => ({
+            name: p.name,
+            isUpNow: p.isUpNow,
+            whereToLook: p.isUpNow
+              ? `${p.altitudeDeg > 45 ? 'high' : p.altitudeDeg > 18 ? 'mid-sky' : 'low'} in the ${p.compass}`
+              : 'below the horizon',
+          })),
         },
-        weather: weather?.available ? weather.current : { available: false, note: weather?.error ?? 'Unavailable' },
-        upcomingEvents: events.slice(0, 14).map((e) => ({
-          id: e.id,
+        weather:
+          weather?.available && weather.current
+            ? {
+                available: true,
+                cloudCover: weather.current.cloudCover,
+                temperatureC: weather.current.temperatureC,
+              }
+            : { available: false },
+        upcomingEvents: events.slice(0, 5).map((e) => ({
           name: e.name,
-          category: e.category,
           dateIso: e.dateIso,
           visibilityStatus: e.visibilityStatus,
-          visibilitySummary: e.visibilitySummary,
-          source: e.source,
-          saved: savedEventIds.has(e.id),
         })),
       };
 
@@ -141,24 +149,90 @@ export function AssistantView({
         body: JSON.stringify({
           message: trimmed,
           explanationLevel: prefs.explanationLevel,
-          history: messages.slice(-8).map((m) => ({ role: m.role, text: m.text })),
+          history: historySnapshot,
           context: contextPayload,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not get an answer right now.');
+
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok && !contentType.includes('text/event-stream')) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || 'Could not get an answer right now.');
       }
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          text: data.reply,
-          timestampIso: new Date().toISOString(),
-        },
-      ]);
+      if (contentType.includes('text/event-stream') && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const appendDelta = (delta: string) => {
+          streamedText += delta;
+          if (!bubbleAdded) {
+            bubbleAdded = true;
+            setSlowResponse(false);
+            window.clearTimeout(slowTimer);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: assistantMsgId,
+                role: 'assistant',
+                text: streamedText,
+                timestampIso: new Date().toISOString(),
+              },
+            ]);
+          } else {
+            const snapshot = streamedText;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, text: snapshot } : m))
+            );
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const payloadStr = line.slice(5).trim();
+            if (!payloadStr) continue;
+            const evt = JSON.parse(payloadStr) as {
+              delta?: string;
+              done?: boolean;
+              error?: string;
+            };
+            if (evt.error) {
+              throw new Error(evt.error);
+            }
+            if (evt.delta) {
+              appendDelta(evt.delta);
+            }
+          }
+        }
+
+        if (!streamedText.trim()) {
+          throw new Error('Ask AI sent back an empty reply. Please try again.');
+        }
+      } else {
+        const data = (await res.json()) as { reply?: string; error?: string };
+        if (!res.ok || !data.reply) {
+          throw new Error(data.error || 'Could not get an answer right now.');
+        }
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: assistantMsgId,
+            role: 'assistant',
+            text: data.reply!,
+            timestampIso: new Date().toISOString(),
+          },
+        ]);
+      }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         setError('That took too long to answer. Please check your connection and ask again.');
@@ -261,7 +335,7 @@ export function AssistantView({
                 </div>
               ))}
 
-              {loading ? (
+              {loading && messages[messages.length - 1]?.role !== 'assistant' ? (
                 <div className="inline-flex items-center gap-2.5 text-base text-[#B2B9CC]">
                   <Loader2 className="w-4 h-4 animate-spin text-[#D4AF6A]" />
                   <span>
