@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import * as Astronomy from 'astronomy-engine';
 import { Check, Download, Loader2, Sparkles } from 'lucide-react';
 import { CONSTELLATION_LINES } from '../data/starCatalog';
@@ -64,6 +64,17 @@ export function BirthdaySkyView({ prefs, geminiAvailable }: BirthdaySkyViewProps
     longitude: prefs.longitude,
     timezone: prefs.timezone,
   });
+
+  useEffect(() => {
+    setCity({
+      label: prefs.locationName,
+      latitude: prefs.latitude,
+      longitude: prefs.longitude,
+      timezone: prefs.timezone,
+    });
+    setAiDescription(null);
+    setAiError(null);
+  }, [prefs.locationName, prefs.latitude, prefs.longitude, prefs.timezone]);
 
   const [aiDescription, setAiDescription] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);

@@ -28,6 +28,14 @@ import { computeSkyTonight, computeUpcomingCalculatedEvents } from './lib/astron
 import { sendBrowserNotification } from './lib/notifications';
 import { sanitizeId } from './lib/format';
 import {
+  hasChosenLocation,
+  isLegacyDefaultSanFrancisco,
+  loadSavedManualLocation,
+  saveManualLocation,
+} from './lib/location';
+import { LocationSearch } from './components/LocationSearch';
+import { MapPin, X } from 'lucide-react';
+import {
   EVENT_CATEGORY_META,
   type AiRecommendation,
   type CelestialEvent,
@@ -45,9 +53,9 @@ const LOCAL_JOURNAL_KEY = 'skycast_journal_v1';
 
 const DEFAULT_PREFS: UserPreferences = {
   displayName: '',
-  locationName: 'San Francisco, California, United States',
-  latitude: 37.7749,
-  longitude: -122.4194,
+  locationName: '',
+  latitude: 0,
+  longitude: 0,
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   interests: ['Planetary observation', 'Meteor showers', 'Eclipses & alignments'],
   preferredCategories: ['solar-eclipse', 'lunar-eclipse', 'meteor-shower', 'conjunction', 'opposition'],
@@ -68,14 +76,61 @@ function loadLocal<T>(key: string, fallback: T): T {
   }
 }
 
+function loadInitialPrefs(): UserPreferences {
+  const stored = loadLocal<Partial<UserPreferences>>(LOCAL_PREFS_KEY, {});
+  const merged: UserPreferences = { ...DEFAULT_PREFS, ...stored };
+  const manualLoc = loadSavedManualLocation();
+
+  if (manualLoc) {
+    return {
+      ...merged,
+      locationName: manualLoc.label,
+      latitude: manualLoc.latitude,
+      longitude: manualLoc.longitude,
+      timezone: manualLoc.timezone,
+    };
+  }
+
+  // Migrate an existing real manual city from skycast_prefs_v1,
+  // but ignore the old hardcoded San Francisco default so we ask instead.
+  if (
+    merged.locationName.trim() &&
+    !isLegacyDefaultSanFrancisco(merged.locationName, merged.latitude, merged.longitude)
+  ) {
+    const saved = saveManualLocation({
+      label: merged.locationName,
+      latitude: merged.latitude,
+      longitude: merged.longitude,
+      timezone: merged.timezone,
+    });
+    return {
+      ...merged,
+      locationName: saved.label,
+      latitude: saved.latitude,
+      longitude: saved.longitude,
+      timezone: saved.timezone,
+    };
+  }
+
+  return {
+    ...merged,
+    locationName: '',
+    latitude: 0,
+    longitude: 0,
+  };
+}
+
 function SkycastApp() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
 
-  const [prefs, setPrefs] = useState<UserPreferences>(() =>
-    loadLocal<UserPreferences>(LOCAL_PREFS_KEY, DEFAULT_PREFS)
-  );
+  const [prefs, setPrefs] = useState<UserPreferences>(loadInitialPrefs);
+  const [showGlobalLocationModal, setShowGlobalLocationModal] = useState(false);
+  const prefsRef = useRef<UserPreferences>(prefs);
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
   const [savedEvents, setSavedEvents] = useState<SavedEventRecord[]>(() =>
     loadLocal<SavedEventRecord[]>(LOCAL_SAVED_KEY, [])
   );
@@ -132,15 +187,56 @@ function SkycastApp() {
             fetchSavedEvents(nextUser.uid),
             fetchJournalEntries(nextUser.uid),
           ]);
+          const localManual = loadSavedManualLocation();
+          const currentLocal = prefsRef.current;
+
           if (remoteProfile) {
-            setPrefs(remoteProfile);
-            localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(remoteProfile));
+            const remoteHasRealLocation =
+              Boolean(remoteProfile.locationName.trim()) &&
+              !isLegacyDefaultSanFrancisco(
+                remoteProfile.locationName,
+                remoteProfile.latitude,
+                remoteProfile.longitude
+              );
+
+            // NEVER let an older cloud profile overwrite a saved manual local choice!
+            let resolved: UserPreferences;
+            if (localManual) {
+              resolved = {
+                ...remoteProfile,
+                locationName: localManual.label,
+                latitude: localManual.latitude,
+                longitude: localManual.longitude,
+                timezone: localManual.timezone,
+              };
+              const cloudDiffers =
+                remoteProfile.locationName !== localManual.label ||
+                Math.abs(remoteProfile.latitude - localManual.latitude) > 0.001 ||
+                Math.abs(remoteProfile.longitude - localManual.longitude) > 0.001;
+              if (cloudDiffers) {
+                await upsertUserProfile(nextUser.uid, resolved).catch(() => {});
+              }
+            } else if (remoteHasRealLocation) {
+              resolved = remoteProfile;
+            } else {
+              resolved = {
+                ...remoteProfile,
+                locationName: '',
+                latitude: 0,
+                longitude: 0,
+              };
+            }
+
+            setPrefs(resolved);
+            localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(resolved));
           } else {
             const initial: UserPreferences = {
-              ...prefs,
-              displayName: prefs.displayName || nextUser.displayName || 'Observer',
+              ...currentLocal,
+              displayName: currentLocal.displayName || nextUser.displayName || 'Observer',
             };
-            await upsertUserProfile(nextUser.uid, initial);
+            if (hasChosenLocation(initial)) {
+              await upsertUserProfile(nextUser.uid, initial).catch(() => {});
+            }
             setPrefs(initial);
           }
           setSavedEvents(remoteSaved);
@@ -184,8 +280,15 @@ function SkycastApp() {
       });
   }, []);
 
-  // Fetch live weather & ISS telemetry when location changes (even before finishing welcome guide)
+  const locationChosen = hasChosenLocation(prefs);
+
+  // Fetch live weather & ISS telemetry when a real location is chosen
   useEffect(() => {
+    if (!locationChosen) {
+      setWeather(null);
+      setWeatherLoading(false);
+      return;
+    }
     let cancelled = false;
 
     const loadWeather = async () => {
@@ -236,7 +339,7 @@ function SkycastApp() {
     return () => {
       cancelled = true;
     };
-  }, [prefs.latitude, prefs.longitude, prefs.timezone, prefs.onboardingCompleted]);
+  }, [locationChosen, prefs.latitude, prefs.longitude, prefs.timezone, prefs.onboardingCompleted]);
 
   // Fetch NASA NeoWs asteroids & JPL Comets once after onboarding
   useEffect(() => {
@@ -488,10 +591,11 @@ function SkycastApp() {
     }
   }, [allEvents, prefs, weather, savedEventIds]);
 
-  // Trigger initial recommendation fetch once after onboarding & health check
+  // Trigger initial recommendation fetch once after onboarding, location & health check
   useEffect(() => {
     if (
       prefs.onboardingCompleted &&
+      locationChosen &&
       !autoRecsFetchedRef.current &&
       allEvents.length > 0 &&
       integrations?.gemini
@@ -499,7 +603,7 @@ function SkycastApp() {
       autoRecsFetchedRef.current = true;
       void fetchRecommendations();
     }
-  }, [prefs.onboardingCompleted, allEvents.length, integrations?.gemini, fetchRecommendations]);
+  }, [prefs.onboardingCompleted, locationChosen, allEvents.length, integrations?.gemini, fetchRecommendations]);
 
   // Active browser reminder checker (runs every 60s when enabled & permission granted)
   useEffect(() => {
@@ -527,13 +631,56 @@ function SkycastApp() {
 
   // Handlers
   const persistPrefs = async (next: UserPreferences) => {
+    if (hasChosenLocation(next)) {
+      saveManualLocation({
+        label: next.locationName,
+        latitude: next.latitude,
+        longitude: next.longitude,
+        timezone: next.timezone,
+      });
+    }
     setPrefs(next);
-    if (user) {
+    try {
+      localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+    if (user && hasChosenLocation(next)) {
       try {
         await upsertUserProfile(user.uid, next);
       } catch {
         // Logged via handleFirestoreError
       }
+    }
+  };
+
+  const handleSaveLocation = (loc: {
+    label: string;
+    latitude: number;
+    longitude: number;
+    timezone: string;
+  }) => {
+    const saved = saveManualLocation(loc);
+    const next: UserPreferences = {
+      ...prefsRef.current,
+      locationName: saved.label,
+      latitude: saved.latitude,
+      longitude: saved.longitude,
+      timezone: saved.timezone,
+    };
+    setPrefs(next);
+    try {
+      localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+    // Reset stale AI recommendations so they refresh for the newly chosen city
+    autoRecsFetchedRef.current = false;
+    setRecommendations([]);
+    setRecsError(null);
+    setShowGlobalLocationModal(false);
+    if (user) {
+      void upsertUserProfile(user.uid, next).catch(() => {});
     }
   };
 
@@ -745,6 +892,8 @@ function SkycastApp() {
       <TopNav
         activePage={activePage}
         enabledPages={['dashboard', 'sky-map', 'solar-system', 'birthday-sky', 'calendar', 'assistant', 'planner']}
+        currentLocationName={prefs.locationName}
+        onOpenLocationPicker={() => setShowGlobalLocationModal(true)}
         onNavigate={(page) => {
           setActivePage(page);
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -755,6 +904,7 @@ function SkycastApp() {
         <div key={activePage} className="animate-skycast-page-in w-full">
         {activePage === 'dashboard' ? (
           <DashboardView
+            key={`${prefs.locationName}:${prefs.latitude}:${prefs.longitude}`}
             prefs={prefs}
             skyTonight={skyTonight}
             weather={weather}
@@ -773,15 +923,7 @@ function SkycastApp() {
               setActivePage('sky-map');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            onChangeLocation={(loc) => {
-              void persistPrefs({
-                ...prefs,
-                locationName: loc.label,
-                latitude: loc.latitude,
-                longitude: loc.longitude,
-                timezone: loc.timezone,
-              });
-            }}
+            onChangeLocation={handleSaveLocation}
             onNavigate={(page) => {
               setActivePage(page);
               window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -892,6 +1034,7 @@ function SkycastApp() {
             authLoading={authLoading}
             integrations={integrations}
             onSavePrefs={persistPrefs}
+            onChangeLocation={handleSaveLocation}
             onGoogleSignIn={handleGoogleSignIn}
             onSignOut={handleSignOut}
             onResetOnboarding={() =>
@@ -909,16 +1052,63 @@ function SkycastApp() {
         </div>
       </footer>
 
+      {/* Prompt for a city whenever no location is chosen, or when Change location is clicked */}
+      {!locationChosen || showGlobalLocationModal ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={locationChosen ? 'Change location' : 'Choose your city'}
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-5"
+        >
+          <div className="w-full max-w-xl bg-[#090D16] border border-white/[0.16] rounded-2xl p-6 md:p-8 shadow-2xl space-y-5">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium uppercase tracking-[0.2em] text-[#D4AF6A] inline-flex items-center gap-1.5">
+                  <MapPin className="w-3.5 h-3.5" />
+                  {locationChosen ? 'Change location' : 'Location needed'}
+                </p>
+                <h2 className="font-serif text-3xl text-white">
+                  {locationChosen ? 'Update your city' : 'Choose your city'}
+                </h2>
+                <p className="text-sm text-[#B2B9CC] leading-relaxed">
+                  {locationChosen
+                    ? 'Your saved city updates Tonight, Sky Map, 3D Sky, Calendar, weather, Plan my night, and Ask AI — even without signing in.'
+                    : 'Search for your city (or use your device location) so SKYCAST shows the real sky above you instead of a default city.'}
+                </p>
+              </div>
+              {locationChosen ? (
+                <button
+                  type="button"
+                  aria-label="Close location picker"
+                  onClick={() => setShowGlobalLocationModal(false)}
+                  className="w-9 h-9 rounded-full border border-white/[0.18] flex items-center justify-center text-[#C7D0E4] hover:text-white hover:border-[#D4AF6A] shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              ) : null}
+            </div>
+
+            <LocationSearch
+              autoFocus
+              currentLocationName={prefs.locationName}
+              onSelect={handleSaveLocation}
+            />
+          </div>
+        </div>
+      ) : null}
+
       {pendingSaveAction ? (
         <SaveSignInPrompt
           actionLabel={pendingSaveAction.label}
           onGoogleSignIn={async () => {
             const cred = await signInWithPopup(auth, googleProvider);
             // Ensure /users/{uid} exists before writing savedEvents/journalEntries (required by firestore.rules)
-            await upsertUserProfile(cred.user.uid, {
-              ...prefs,
-              displayName: prefs.displayName || cred.user.displayName || 'Observer',
-            }).catch(() => {});
+            if (hasChosenLocation(prefsRef.current)) {
+              await upsertUserProfile(cred.user.uid, {
+                ...prefsRef.current,
+                displayName: prefsRef.current.displayName || cred.user.displayName || 'Observer',
+              }).catch(() => {});
+            }
             const action = pendingSaveAction;
             setPendingSaveAction(null);
             await action.run(cred.user.uid);

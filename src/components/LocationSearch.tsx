@@ -185,7 +185,14 @@ export function LocationSearch({
       ) : null}
 
       <p className="text-sm text-[#98A1B8]">
-        Showing the sky for: <span className="text-white font-medium">{currentLocationName}</span>
+        {currentLocationName ? (
+          <>
+            Showing the sky for:{' '}
+            <span className="text-white font-medium">{currentLocationName}</span>
+          </>
+        ) : (
+          'No city chosen yet — search above or use your device location.'
+        )}
       </p>
     </div>
   );

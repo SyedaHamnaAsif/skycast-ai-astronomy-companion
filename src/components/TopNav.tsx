@@ -3,6 +3,7 @@ import {
   BookOpen,
   Calendar,
   Compass,
+  MapPin,
   Menu,
   MessageSquare,
   Moon,
@@ -17,6 +18,8 @@ interface TopNavProps {
   activePage: NavPage;
   onNavigate: (page: NavPage) => void;
   enabledPages?: NavPage[];
+  currentLocationName?: string;
+  onOpenLocationPicker?: () => void;
 }
 
 const ALL_NAV_ITEMS: Array<{ id: NavPage; label: string; shortLabel: string; icon: typeof Moon }> = [
@@ -29,7 +32,13 @@ const ALL_NAV_ITEMS: Array<{ id: NavPage; label: string; shortLabel: string; ico
   { id: 'planner', label: 'My Journal', shortLabel: 'Journal', icon: BookOpen },
 ];
 
-export function TopNav({ activePage, onNavigate, enabledPages }: TopNavProps) {
+export function TopNav({
+  activePage,
+  onNavigate,
+  enabledPages,
+  currentLocationName = '',
+  onOpenLocationPicker,
+}: TopNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const navItems = enabledPages
@@ -45,10 +54,14 @@ export function TopNav({ activePage, onNavigate, enabledPages }: TopNavProps) {
     setMobileOpen(false);
   };
 
+  const shortCityLabel = currentLocationName
+    ? currentLocationName.split(',')[0].trim()
+    : 'Choose city';
+
   return (
     <>
       <header className="sticky top-0 z-40 bg-[#05070B]/80 backdrop-blur-md border-b border-white/[0.08]">
-        <div className="max-w-[1400px] mx-auto px-5 md:px-10 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-[1400px] mx-auto px-5 md:px-10 h-16 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => handleSelect('dashboard')}
@@ -60,7 +73,7 @@ export function TopNav({ activePage, onNavigate, enabledPages }: TopNavProps) {
 
           {/* Desktop navigation */}
           <nav
-            className="hidden lg:flex items-center gap-5 xl:gap-7"
+            className="hidden lg:flex items-center gap-5 xl:gap-6"
             aria-label="Primary navigation"
           >
             {navItems.map((item) => {
@@ -89,19 +102,43 @@ export function TopNav({ activePage, onNavigate, enabledPages }: TopNavProps) {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
+            {onOpenLocationPicker ? (
+              <button
+                type="button"
+                onClick={onOpenLocationPicker}
+                title={
+                  currentLocationName
+                    ? `Change location (currently ${currentLocationName})`
+                    : 'Choose your city'
+                }
+                aria-label={
+                  currentLocationName
+                    ? `Change location, currently ${currentLocationName}`
+                    : 'Change location'
+                }
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-full border border-white/[0.16] hover:border-[#D4AF6A] bg-white/[0.03] hover:bg-white/[0.07] text-[13px] font-medium text-[#F2F4F8] max-w-[170px] sm:max-w-[220px] transition-colors shrink-0"
+              >
+                <MapPin className="w-3.5 h-3.5 text-[#D4AF6A] shrink-0" strokeWidth={2} />
+                <span className="truncate">{shortCityLabel}</span>
+                <span className="hidden xl:inline text-[11px] text-[#D4AF6A] shrink-0">
+                  · Change
+                </span>
+              </button>
+            ) : null}
+
             <button
               type="button"
               onClick={() => handleSelect('settings')}
               aria-label="Settings"
-              className={`hidden lg:inline-flex items-center gap-1.5 min-h-[44px] px-2.5 text-[13.5px] font-medium whitespace-nowrap shrink-0 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF6A] ${
+              className={`hidden lg:inline-flex items-center gap-1.5 min-h-[44px] px-2 text-[13.5px] font-medium whitespace-nowrap shrink-0 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF6A] ${
                 activePage === 'settings'
                   ? 'text-[#D4AF6A]'
                   : 'text-[#A9B2C7] hover:text-white'
               }`}
             >
               <SlidersHorizontal className="w-4 h-4" strokeWidth={1.75} />
-              <span>Settings</span>
+              <span className="hidden xl:inline">Settings</span>
             </button>
 
             {/* Compact menu button for tablet & mobile (extra pages + Settings) */}
@@ -109,17 +146,17 @@ export function TopNav({ activePage, onNavigate, enabledPages }: TopNavProps) {
               type="button"
               onClick={() => setMobileOpen((prev) => !prev)}
               aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-              className="lg:hidden inline-flex items-center gap-2 min-h-[42px] px-3.5 text-sm font-medium text-white border border-white/[0.16] bg-white/[0.03] hover:bg-white/[0.08] rounded-full transition-colors"
+              className="lg:hidden inline-flex items-center gap-2 min-h-[40px] px-3 text-sm font-medium text-white border border-white/[0.16] bg-white/[0.03] hover:bg-white/[0.08] rounded-full transition-colors"
             >
               {mobileOpen ? (
                 <>
                   <X className="w-4 h-4" strokeWidth={1.8} />
-                  <span>Close</span>
+                  <span className="hidden sm:inline">Close</span>
                 </>
               ) : (
                 <>
                   <Menu className="w-4 h-4" strokeWidth={1.8} />
-                  <span>More</span>
+                  <span className="hidden sm:inline">More</span>
                 </>
               )}
             </button>
@@ -132,6 +169,27 @@ export function TopNav({ activePage, onNavigate, enabledPages }: TopNavProps) {
             aria-label="All pages navigation"
             className="lg:hidden border-t border-white/[0.09] bg-[#070A12]/98 backdrop-blur-xl px-5 py-4 flex flex-col gap-1"
           >
+            {onOpenLocationPicker ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  onOpenLocationPicker();
+                }}
+                className="flex items-center justify-between gap-3 px-3.5 min-h-[48px] mb-2 rounded-xl border border-[#D4AF6A]/40 bg-[#D4AF6A]/10 text-left"
+              >
+                <span className="flex items-center gap-2.5 min-w-0 text-sm text-white">
+                  <MapPin className="w-4 h-4 text-[#D4AF6A] shrink-0" />
+                  <span className="truncate">
+                    {currentLocationName || 'No city selected yet'}
+                  </span>
+                </span>
+                <span className="text-xs font-medium text-[#D4AF6A] shrink-0">
+                  Change location
+                </span>
+              </button>
+            ) : null}
+
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive =

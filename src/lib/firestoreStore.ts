@@ -30,11 +30,13 @@ export async function fetchUserProfile(uid: string): Promise<UserPreferences | n
     const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
     const d = snap.data();
+    const rawLat = typeof d.latitude === 'number' ? d.latitude : NaN;
+    const rawLon = typeof d.longitude === 'number' ? d.longitude : NaN;
     return {
       displayName: String(d.displayName ?? 'Observer'),
-      locationName: String(d.locationName ?? 'San Francisco, United States'),
-      latitude: Number(d.latitude ?? 37.7749),
-      longitude: Number(d.longitude ?? -122.4194),
+      locationName: typeof d.locationName === 'string' ? d.locationName.trim() : '',
+      latitude: Number.isFinite(rawLat) ? rawLat : 0,
+      longitude: Number.isFinite(rawLon) ? rawLon : 0,
       timezone: String(d.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone),
       interests: Array.isArray(d.interests) ? d.interests.slice(0, 10).map(String) : [],
       preferredCategories: Array.isArray(d.preferredCategories)

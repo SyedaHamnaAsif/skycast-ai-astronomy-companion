@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Bell, Check, LogIn, LogOut, RotateCcw } from 'lucide-react';
 import {
   ALL_EVENT_CATEGORIES,
@@ -27,6 +27,12 @@ interface SettingsViewProps {
     issLivePosition: boolean;
   } | null;
   onSavePrefs: (prefs: UserPreferences) => Promise<void> | void;
+  onChangeLocation?: (loc: {
+    label: string;
+    latitude: number;
+    longitude: number;
+    timezone: string;
+  }) => void;
   onGoogleSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onResetOnboarding: () => void;
@@ -38,6 +44,7 @@ export function SettingsView({
   authLoading,
   integrations,
   onSavePrefs,
+  onChangeLocation,
   onGoogleSignIn,
   onSignOut,
   onResetOnboarding,
@@ -46,6 +53,16 @@ export function SettingsView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [permState, setPermState] = useState(getNotificationSupport());
+
+  useEffect(() => {
+    setDraft((prev) => ({
+      ...prev,
+      locationName: prefs.locationName,
+      latitude: prefs.latitude,
+      longitude: prefs.longitude,
+      timezone: prefs.timezone,
+    }));
+  }, [prefs.locationName, prefs.latitude, prefs.longitude, prefs.timezone]);
 
   const handleSave = async () => {
     await onSavePrefs({
@@ -171,15 +188,16 @@ export function SettingsView({
         </div>
         <LocationSearch
           currentLocationName={draft.locationName}
-          onSelect={(loc) =>
+          onSelect={(loc) => {
             setDraft((prev) => ({
               ...prev,
               locationName: loc.label,
               latitude: loc.latitude,
               longitude: loc.longitude,
               timezone: loc.timezone,
-            }))
-          }
+            }));
+            onChangeLocation?.(loc);
+          }}
         />
       </section>
 
