@@ -1,0 +1,6 @@
+{
+  "name": "SKYCAST",
+  "description": "Personal astronomy companion with calculated ephemeris, live weather and cloud cover, interactive sky map, observation planner, and a Gemini-powered astronomy assistant.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

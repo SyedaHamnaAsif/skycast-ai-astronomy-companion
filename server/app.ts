@@ -1,0 +1,1189 @@
+import express from 'express';
+import type { Request, Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
+
+// Shared Gemini client (server-side only — never exposed to browser)
+export function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+// Simple in-memory TTL cache for external API responses
+interface CacheEntry<T> {
+  data: T;
+  expiresAt: number;
+}
+const apiCache = new Map<string, CacheEntry<unknown>>();
+
+function getCached<T>(key: string): T | null {
+  const entry = apiCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    apiCache.delete(key);
+    return null;
+  }
+  return entry.data as T;
+}
+
+function setCached<T>(key: string, data: T, ttlMs: number): void {
+  if (apiCache.size > 200) {
+    const firstKey = apiCache.keys().next().value;
+    if (firstKey) apiCache.delete(firstKey);
+  }
+  apiCache.set(key, { data, expiresAt: Date.now() + ttlMs });
+}
+
+function parseFiniteNumber(value: unknown, min: number, max: number): number | null {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return num;
+}
+
+function clampString(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function isValidIsoDate(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 9000): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'SKYCAST-Astronomy-Companion/1.0',
+      },
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      const err = new Error(`Upstream HTTP ${response.status}: ${text.slice(0, 200)}`);
+      (err as Error & { status?: number }).status = response.status;
+      throw err;
+    }
+    return await response.json();
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutErr = new Error('The external data service took too long to respond.');
+      (timeoutErr as Error & { status?: number }).status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs = 30000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('AI_TIMEOUT');
+          (err as Error & { status?: number }).status = 504;
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// Strict system prompt builder shared by all SKYCAST Gemini endpoints
+export function buildAstronomySystemInstruction(
+  level: string,
+  contextSummary: string,
+  extraRules: string[] = []
+): string {
+  const levelGuide =
+    level === 'advanced'
+      ? 'Use precise astronomical terminology (right ascension, declination, elongation, apparent magnitude, optical seeing) suited for experienced amateur astronomers, while still explaining clearly.'
+      : level === 'intermediate'
+        ? 'Balance clear plain language with helpful observing details such as approximate height above the horizon, compass direction, and binocular or small-telescope tips.'
+        : 'Use warm, simple, everyday language for someone who knows nothing about astronomy. Keep sentences short and avoid jargon like ephemeris, magnitude, right ascension, declination, altitude degrees, or azimuth — say "low in the west", "very bright", or "no telescope needed".';
+
+  return [
+    'You are SKYCAST, a friendly, safety-conscious stargazing guide.',
+    levelGuide,
+    'Mandatory rules:',
+    '1. ONLY use the supplied verified context data for current sky facts (weather, clouds, temperature, moon phase, sunrise/sunset, moonrise/moonset, visible planets, stars, or event dates/times). NEVER guess or invent missing sky facts.',
+    '2. If any requested data is missing or marked unavailable in the context, state plainly that the data is unavailable right now instead of making it up.',
+    '3. Politely decline unrelated questions (anything outside astronomy, stargazing, night sky viewing, planets, stars, eclipses, weather for viewing, binoculars/telescopes, or space science) in one brief, friendly sentence and invite an astronomy question.',
+    '4. Safety rule: Whenever the Sun, daytime sky viewing, solar eclipses, or pointing binoculars/telescopes near the Sun are mentioned, ALWAYS warn clearly NEVER to look directly at the Sun without certified solar protection (ISO 12312-2 eclipse glasses or a proper solar filter on the front of optics — never regular sunglasses).',
+    '5. Keep answers concise, clear, and easy to read on a phone screen.',
+    ...extraRules,
+    '',
+    'Verified current sky context (JSON):',
+    contextSummary.slice(0, 14000),
+  ].join('\n');
+}
+
+function formatGeminiError(err: unknown, fallbackMessage: string): { status: number; body: { error: string } } {
+  const msg = err instanceof Error ? err.message : '';
+  if (msg === 'AI_TIMEOUT') {
+    return {
+      status: 504,
+      body: { error: 'Ask AI took too long to respond. Please try again in a moment.' },
+    };
+  }
+  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+    return {
+      status: 502,
+      body: { error: 'The AI service key was rejected on the server. Please check GEMINI_API_KEY.' },
+    };
+  }
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      body: { error: 'Too many requests right now. Please wait a few seconds and try again.' },
+    };
+  }
+  return {
+    status: 502,
+    body: { error: fallbackMessage },
+  };
+}
+
+export function createApiApp(): express.Express {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  // Basic security headers for API responses
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // Health check & integration readiness (never exposes secrets)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const geminiKey = process.env.GEMINI_API_KEY?.trim();
+    const nasaKey = process.env.NASA_API_KEY?.trim();
+    const n2yoKey = process.env.N2YO_API_KEY?.trim();
+    res.json({
+      ok: true,
+      integrations: {
+        gemini: Boolean(geminiKey && geminiKey !== 'MY_GEMINI_API_KEY'),
+        nasaCustomKey: Boolean(nasaKey),
+        n2yoIssPasses: Boolean(n2yoKey),
+        weatherOpenMeteo: true,
+        jplComets: true,
+        issLivePosition: true,
+      },
+    });
+  });
+
+  // Geocoding via Open-Meteo (free, no key required)
+  app.get('/api/geocode', async (req: Request, res: Response) => {
+    const q = clampString(req.query.q, 80);
+    if (q.length < 2) {
+      res.status(400).json({ results: [], error: 'Please type at least 2 letters of a city name.' });
+      return;
+    }
+
+    const cacheKey = `geo:${q.toLowerCase()}`;
+    const cached = getCached<unknown>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    try {
+      const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`;
+      const raw = (await fetchJsonWithTimeout(url, 8000)) as {
+        results?: Array<{
+          id: number;
+          name: string;
+          admin1?: string;
+          country?: string;
+          latitude: number;
+          longitude: number;
+          timezone?: string;
+        }>;
+      };
+
+      const results = (raw.results ?? []).map((item) => ({
+        id: item.id,
+        name: item.name,
+        region: item.admin1 ?? '',
+        country: item.country ?? '',
+        label: [item.name, item.admin1, item.country].filter(Boolean).join(', '),
+        latitude: item.latitude,
+        longitude: item.longitude,
+        timezone: item.timezone ?? 'UTC',
+      }));
+
+      const payload = { results, source: 'Open-Meteo Geocoding API' };
+      setCached(cacheKey, payload, 1000 * 60 * 60 * 6);
+      res.json(payload);
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status === 504 ? 504 : 502;
+      res.status(status).json({
+        results: [],
+        error:
+          status === 504
+            ? 'City search timed out. Please try again.'
+            : 'City search is temporarily unavailable. Please try again shortly.',
+      });
+    }
+  });
+
+  // Live weather & astronomical cloud cover via Open-Meteo (free, no key required)
+  app.get('/api/weather', async (req: Request, res: Response) => {
+    const lat = parseFiniteNumber(req.query.lat, -90, 90);
+    const lon = parseFiniteNumber(req.query.lon, -180, 180);
+    const tz = clampString(req.query.tz, 64) || 'auto';
+
+    if (lat === null || lon === null) {
+      res.status(400).json({ available: false, error: 'Valid latitude and longitude are required.' });
+      return;
+    }
+
+    const cacheKey = `wx:${lat.toFixed(2)}:${lon.toFixed(2)}:${tz}`;
+    const cached = getCached<unknown>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({
+        latitude: lat.toFixed(4),
+        longitude: lon.toFixed(4),
+        timezone: tz,
+        current:
+          'temperature_2m,relative_humidity_2m,apparent_temperature,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,wind_speed_10m,weather_code,is_day,precipitation',
+        hourly: 'cloud_cover,visibility,temperature_2m,relative_humidity_2m,precipitation_probability',
+        forecast_days: '2',
+      });
+
+      const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
+      const raw = (await fetchJsonWithTimeout(url, 8500)) as {
+        timezone?: string;
+        current?: {
+          time: string;
+          temperature_2m: number;
+          relative_humidity_2m: number;
+          apparent_temperature: number;
+          cloud_cover: number;
+          cloud_cover_low: number;
+          cloud_cover_mid: number;
+          cloud_cover_high: number;
+          wind_speed_10m: number;
+          weather_code: number;
+          is_day: number;
+          precipitation: number;
+        };
+        hourly?: {
+          time: string[];
+          cloud_cover: number[];
+          visibility: number[];
+          temperature_2m: number[];
+          relative_humidity_2m: number[];
+          precipitation_probability: number[];
+        };
+      };
+
+      const current = raw.current;
+      if (!current) {
+        throw new Error('Weather response missing current conditions.');
+      }
+
+      const hourlyTimes = raw.hourly?.time ?? [];
+      const currentTimePrefix = current.time.slice(0, 13);
+      const startIdx = Math.max(
+        0,
+        hourlyTimes.findIndex((t) => t.startsWith(currentTimePrefix))
+      );
+
+      const hourly = hourlyTimes.slice(startIdx, startIdx + 24).map((time, offset) => {
+        const idx = startIdx + offset;
+        return {
+          time,
+          cloudCover: raw.hourly?.cloud_cover?.[idx] ?? null,
+          visibilityKm:
+            typeof raw.hourly?.visibility?.[idx] === 'number'
+              ? Number((raw.hourly.visibility[idx] / 1000).toFixed(1))
+              : null,
+          temperatureC: raw.hourly?.temperature_2m?.[idx] ?? null,
+          humidity: raw.hourly?.relative_humidity_2m?.[idx] ?? null,
+          precipitationProbability: raw.hourly?.precipitation_probability?.[idx] ?? null,
+        };
+      });
+
+      const payload = {
+        available: true,
+        source: 'Open-Meteo Weather API',
+        fetchedAt: new Date().toISOString(),
+        timezone: raw.timezone ?? tz,
+        current: {
+          time: current.time,
+          temperatureC: current.temperature_2m,
+          apparentTemperatureC: current.apparent_temperature,
+          humidity: current.relative_humidity_2m,
+          cloudCover: current.cloud_cover,
+          cloudCoverLow: current.cloud_cover_low,
+          cloudCoverMid: current.cloud_cover_mid,
+          cloudCoverHigh: current.cloud_cover_high,
+          windSpeedKmh: current.wind_speed_10m,
+          weatherCode: current.weather_code,
+          isDay: current.is_day === 1,
+          precipitationMm: current.precipitation,
+          visibilityKm: hourly[0]?.visibilityKm ?? null,
+        },
+        hourly,
+      };
+
+      setCached(cacheKey, payload, 1000 * 60 * 10);
+      res.json(payload);
+    } catch {
+      res.status(502).json({
+        available: false,
+        source: 'Open-Meteo Weather API',
+        error: 'Live weather and cloud-cover data could not be retrieved right now.',
+      });
+    }
+  });
+
+  // NASA NeoWs Asteroid Close Approaches
+  app.get('/api/neo', async (req: Request, res: Response) => {
+    const now = new Date();
+    const defaultStart = now.toISOString().slice(0, 10);
+    const endObj = new Date(now.getTime() + 6 * 24 * 60 * 60 * 1000);
+    const defaultEnd = endObj.toISOString().slice(0, 10);
+
+    const start = clampString(req.query.start, 10) || defaultStart;
+    const end = clampString(req.query.end, 10) || defaultEnd;
+
+    if (!isValidIsoDate(start) || !isValidIsoDate(end)) {
+      res.status(400).json({ available: false, error: 'Dates must be formatted as YYYY-MM-DD.' });
+      return;
+    }
+
+    const cacheKey = `neo:${start}:${end}`;
+    const cached = getCached<unknown>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    const apiKey = process.env.NASA_API_KEY?.trim() || 'DEMO_KEY';
+    try {
+      const url = `https://api.nasa.gov/neo/rest/v1/feed?start_date=${encodeURIComponent(start)}&end_date=${encodeURIComponent(end)}&api_key=${encodeURIComponent(apiKey)}`;
+      const raw = (await fetchJsonWithTimeout(url, 9500)) as {
+        near_earth_objects?: Record<
+          string,
+          Array<{
+            id: string;
+            name: string;
+            nasa_jpl_url: string;
+            absolute_magnitude_h: number;
+            is_potentially_hazardous_asteroid: boolean;
+            estimated_diameter?: {
+              meters?: {
+                estimated_diameter_min: number;
+                estimated_diameter_max: number;
+              };
+            };
+            close_approach_data?: Array<{
+              epoch_date_close_approach: number;
+              relative_velocity?: { kilometers_per_hour?: string };
+              miss_distance?: { lunar?: string; kilometers?: string };
+            }>;
+          }>
+        >;
+      };
+
+      const items: Array<{
+        id: string;
+        name: string;
+        dateIso: string;
+        epochMs: number;
+        diameterMinM: number | null;
+        diameterMaxM: number | null;
+        missDistanceLunar: number | null;
+        missDistanceKm: number | null;
+        velocityKmh: number | null;
+        magnitudeH: number;
+        hazardous: boolean;
+        jplUrl: string;
+      }> = [];
+
+      const byDate = raw.near_earth_objects ?? {};
+      for (const dateKey of Object.keys(byDate).sort()) {
+        for (const neo of byDate[dateKey]) {
+          const approach = neo.close_approach_data?.[0];
+          if (!approach) continue;
+          items.push({
+            id: `neo-${neo.id}`,
+            name: neo.name.replace(/^\(|\)$/g, ''),
+            dateIso: new Date(approach.epoch_date_close_approach).toISOString(),
+            epochMs: approach.epoch_date_close_approach,
+            diameterMinM: neo.estimated_diameter?.meters?.estimated_diameter_min
+              ? Math.round(neo.estimated_diameter.meters.estimated_diameter_min)
+              : null,
+            diameterMaxM: neo.estimated_diameter?.meters?.estimated_diameter_max
+              ? Math.round(neo.estimated_diameter.meters.estimated_diameter_max)
+              : null,
+            missDistanceLunar: approach.miss_distance?.lunar
+              ? Number(Number(approach.miss_distance.lunar).toFixed(2))
+              : null,
+            missDistanceKm: approach.miss_distance?.kilometers
+              ? Math.round(Number(approach.miss_distance.kilometers))
+              : null,
+            velocityKmh: approach.relative_velocity?.kilometers_per_hour
+              ? Math.round(Number(approach.relative_velocity.kilometers_per_hour))
+              : null,
+            magnitudeH: neo.absolute_magnitude_h,
+            hazardous: Boolean(neo.is_potentially_hazardous_asteroid),
+            jplUrl: neo.nasa_jpl_url,
+          });
+        }
+      }
+
+      items.sort((a, b) => (a.missDistanceLunar ?? 9999) - (b.missDistanceLunar ?? 9999));
+
+      const payload = {
+        available: true,
+        source: 'NASA NeoWs API (JPL)',
+        usingDemoKey: apiKey === 'DEMO_KEY',
+        fetchedAt: new Date().toISOString(),
+        approaches: items.slice(0, 12),
+      };
+
+      setCached(cacheKey, payload, 1000 * 60 * 60 * 2);
+      res.json(payload);
+    } catch (err) {
+      const status = (err as Error & { status?: number }).status;
+      res.status(status === 429 ? 429 : 502).json({
+        available: false,
+        source: 'NASA NeoWs API (JPL)',
+        rateLimited: status === 429,
+        error:
+          status === 429
+            ? 'NASA public limit reached. Try again later or add NASA_API_KEY on the server.'
+            : 'Asteroid close-approach data could not be loaded right now.',
+        approaches: [],
+      });
+    }
+  });
+
+  // NASA/JPL Small-Body Database Close-Approach API for Comets (public, no key required)
+  app.get('/api/comets', async (_req: Request, res: Response) => {
+    const cacheKey = 'jpl:comets';
+    const cached = getCached<unknown>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    try {
+      const nowIso = new Date().toISOString().slice(0, 10);
+      const maxDate = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const url = `https://ssd-api.jpl.nasa.gov/cad.api?body=Earth&kind=c&date-min=${nowIso}&date-max=${maxDate}&dist-max=3.0&sort=date&fullname=true`;
+      const raw = (await fetchJsonWithTimeout(url, 9500)) as {
+        fields?: string[];
+        data?: string[][];
+      };
+
+      const fields = raw.fields ?? [];
+      const idx = (name: string) => fields.indexOf(name);
+      const comets = (raw.data ?? []).slice(0, 12).map((row, i) => {
+        const des = row[idx('des')] ?? `comet-${i}`;
+        const fullname = (row[idx('fullname')] ?? des).trim();
+        const cd = row[idx('cd')] ?? '';
+        const distAu = row[idx('dist')] ? Number(Number(row[idx('dist')]).toFixed(3)) : null;
+        const vRel = row[idx('v_rel')] ? Number(Number(row[idx('v_rel')]).toFixed(2)) : null;
+        const hMag = row[idx('h')] ? Number(row[idx('h')]) : null;
+
+        const parsedDate = Date.parse(cd.replace(/-/g, ' ') + ' UTC');
+        const dateIso = Number.isFinite(parsedDate)
+          ? new Date(parsedDate).toISOString()
+          : new Date().toISOString();
+
+        return {
+          id: `comet-${des.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+          designation: des,
+          name: fullname,
+          dateIso,
+          dateLabel: cd,
+          distanceAu: distAu,
+          velocityKms: vRel,
+          absoluteMagnitude: hMag,
+        };
+      });
+
+      const payload = {
+        available: true,
+        source: 'NASA/JPL SBDB Close-Approach API',
+        fetchedAt: new Date().toISOString(),
+        comets,
+      };
+
+      setCached(cacheKey, payload, 1000 * 60 * 60 * 6);
+      res.json(payload);
+    } catch {
+      res.status(502).json({
+        available: false,
+        source: 'NASA/JPL SBDB Close-Approach API',
+        error: 'Comet data could not be loaded right now.',
+        comets: [],
+      });
+    }
+  });
+
+  // ISS Live Position + Optional N2YO visual passes
+  app.get('/api/iss', async (req: Request, res: Response) => {
+    const lat = parseFiniteNumber(req.query.lat, -90, 90);
+    const lon = parseFiniteNumber(req.query.lon, -180, 180);
+    const n2yoKey = process.env.N2YO_API_KEY?.trim();
+
+    type IssPosition = {
+      latitude: number;
+      longitude: number;
+      altitudeKm: number;
+      velocityKmh: number;
+      visibility: string;
+      timestamp: string;
+    };
+    let livePosition: IssPosition | null = null;
+    let positionError: string | null = null;
+
+    try {
+      const posCacheKey = 'iss:pos';
+      let posData = getCached<IssPosition>(posCacheKey);
+      if (!posData) {
+        const raw = (await fetchJsonWithTimeout('https://api.wheretheiss.at/v1/satellites/25544', 7000)) as {
+          latitude: number;
+          longitude: number;
+          altitude: number;
+          velocity: number;
+          visibility: string;
+          timestamp: number;
+        };
+        posData = {
+          latitude: Number(raw.latitude.toFixed(3)),
+          longitude: Number(raw.longitude.toFixed(3)),
+          altitudeKm: Number(raw.altitude.toFixed(1)),
+          velocityKmh: Math.round(raw.velocity),
+          visibility: raw.visibility,
+          timestamp: new Date(raw.timestamp * 1000).toISOString(),
+        };
+        setCached(posCacheKey, posData, 1000 * 30);
+      }
+      livePosition = posData;
+    } catch {
+      positionError = 'Live space station location is unavailable right now.';
+    }
+
+    let passes: Array<{
+      id: string;
+      startUtc: string;
+      endUtc: string;
+      durationSec: number;
+      maxElevationDeg: number;
+      startAzCompass: string;
+      maxAzCompass: string;
+      endAzCompass: string;
+      magnitude: number;
+    }> = [];
+    let passesError: string | null = null;
+
+    if (n2yoKey && lat !== null && lon !== null) {
+      const passCacheKey = `iss:passes:${lat.toFixed(1)}:${lon.toFixed(1)}`;
+      const cachedPasses = getCached<typeof passes>(passCacheKey);
+      if (cachedPasses) {
+        passes = cachedPasses;
+      } else {
+        try {
+          const url = `https://api.n2yo.com/rest/v1/satellite/visualpasses/25544/${lat.toFixed(4)}/${lon.toFixed(4)}/0/7/120/?apiKey=${encodeURIComponent(n2yoKey)}`;
+          const raw = (await fetchJsonWithTimeout(url, 8500)) as {
+            passes?: Array<{
+              startUTC: number;
+              endUTC: number;
+              duration: number;
+              maxEl: number;
+              startAzCompass: string;
+              maxAzCompass: string;
+              endAzCompass: string;
+              mag: number;
+            }>;
+          };
+          passes = (raw.passes ?? []).slice(0, 8).map((p, i) => ({
+            id: `iss-pass-${p.startUTC}-${i}`,
+            startUtc: new Date(p.startUTC * 1000).toISOString(),
+            endUtc: new Date(p.endUTC * 1000).toISOString(),
+            durationSec: p.duration,
+            maxElevationDeg: p.maxEl,
+            startAzCompass: p.startAzCompass,
+            maxAzCompass: p.maxAzCompass,
+            endAzCompass: p.endAzCompass,
+            magnitude: p.mag,
+          }));
+          setCached(passCacheKey, passes, 1000 * 60 * 30);
+        } catch {
+          passesError = 'Space station flyover times could not be loaded right now.';
+        }
+      }
+    }
+
+    res.json({
+      livePosition,
+      positionSource: 'WhereTheISS.at API',
+      positionError,
+      passesConfigured: Boolean(n2yoKey),
+      passesSource: n2yoKey ? 'N2YO Visual Passes API' : null,
+      passes,
+      passesError,
+    });
+  });
+
+  // NASA APOD (Astronomy Picture of the Day — text metadata)
+  app.get('/api/apod', async (_req: Request, res: Response) => {
+    const cacheKey = 'nasa:apod';
+    const cached = getCached<unknown>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    const apiKey = process.env.NASA_API_KEY?.trim() || 'DEMO_KEY';
+    try {
+      const url = `https://api.nasa.gov/planetary/apod?api_key=${encodeURIComponent(apiKey)}`;
+      const raw = (await fetchJsonWithTimeout(url, 8000)) as {
+        title: string;
+        explanation: string;
+        date: string;
+        copyright?: string;
+        media_type: string;
+      };
+      const payload = {
+        available: true,
+        source: 'NASA APOD API',
+        title: raw.title,
+        explanation: raw.explanation,
+        date: raw.date,
+        copyright: raw.copyright ?? 'NASA / Public Domain',
+        mediaType: raw.media_type,
+      };
+      setCached(cacheKey, payload, 1000 * 60 * 60 * 6);
+      res.json(payload);
+    } catch {
+      res.json({
+        available: false,
+        source: 'NASA APOD API',
+        error: 'NASA Astronomy Picture of the Day is temporarily unavailable.',
+      });
+    }
+  });
+
+  // 1. Gemini AI "Plan my night" viewing plan
+  app.post('/api/ai/plan-night', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'The AI planner is not configured on the server yet. Please set GEMINI_API_KEY.',
+      });
+      return;
+    }
+
+    const level = ['beginner', 'intermediate', 'advanced'].includes(req.body?.explanationLevel)
+      ? req.body.explanationLevel
+      : 'beginner';
+    const equipment = ['eyes', 'binoculars', 'telescope'].includes(req.body?.equipment)
+      ? req.body.equipment
+      : 'eyes';
+    const location = req.body?.location && typeof req.body.location === 'object' ? req.body.location : null;
+    const weather = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : { available: false };
+    const skyTonight = req.body?.skyTonight && typeof req.body.skyTonight === 'object' ? req.body.skyTonight : null;
+    const visibleStars = Array.isArray(req.body?.visibleStars) ? req.body.visibleStars.slice(0, 12) : [];
+
+    if (!location || !skyTonight) {
+      res.status(400).json({ error: 'Location and current sky data are required to plan your night.' });
+      return;
+    }
+
+    const equipmentDescription =
+      equipment === 'telescope'
+        ? 'a backyard telescope'
+        : equipment === 'binoculars'
+          ? 'a pair of binoculars'
+          : 'naked eyes only (no binoculars or telescope)';
+
+    const systemInstruction = buildAstronomySystemInstruction(
+      level,
+      JSON.stringify({
+        location,
+        weather,
+        skyTonight,
+        visibleStars,
+        userExperienceLevel: level,
+        userEquipment: equipmentDescription,
+      }),
+      [
+        `Tailor every viewing tip specifically for someone using ${equipmentDescription}.`,
+        'Only include objects present in the verified skyTonight.planets, Moon, or visibleStars context.',
+        'If live weather is unavailable (weather.available === false), clearly state that cloud cover could not be confirmed.',
+        'Include a brief, practical safetyNote mentioning dark adaptation, dressing warmly, and never looking directly at the Sun without certified ISO 12312-2 solar protection.',
+      ]
+    );
+
+    const prompt =
+      'Write a simple, practical step-by-step viewing plan for tonight using ONLY the supplied verified data. Return valid JSON matching the requested schema.';
+
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                verdict: {
+                  type: 'string',
+                  description: 'Short verdict headline based on supplied weather and moon data.',
+                },
+                bestWindow: {
+                  type: 'string',
+                  description: 'Best time window to step outside tonight using supplied sunset/rise/set data.',
+                },
+                summary: {
+                  type: 'string',
+                  description: '2-3 plain sentences explaining tonight’s plan for the user’s equipment and level.',
+                },
+                stops: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      bestTime: { type: 'string' },
+                      whereToLook: { type: 'string' },
+                      tip: { type: 'string' },
+                    },
+                    required: ['name', 'bestTime', 'whereToLook', 'tip'],
+                  },
+                  description: 'Up to 4 recommended sights in order of what to look at first.',
+                },
+                whatToBring: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '3 to 4 simple items to bring outside.',
+                },
+                safetyNote: {
+                  type: 'string',
+                  description: 'One brief safety reminder including never looking at the Sun without certified solar protection.',
+                },
+              },
+              required: ['verdict', 'bestWindow', 'summary', 'stops', 'whatToBring', 'safetyNote'],
+            },
+          },
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawText);
+      res.json({ plan: parsed, model: 'gemini-helium' });
+    } catch (err) {
+      const mapped = formatGeminiError(err, 'Could not build your viewing plan right now. Please try again.');
+      res.status(mapped.status).json(mapped.body);
+    }
+  });
+
+  // 2. Gemini AI Astronomy Assistant Chat
+  app.post('/api/ai/chat', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Ask AI is not configured on the server yet. Please set GEMINI_API_KEY.',
+      });
+      return;
+    }
+
+    const message = clampString(req.body?.message, 2000);
+    const level = ['beginner', 'intermediate', 'advanced'].includes(req.body?.explanationLevel)
+      ? req.body.explanationLevel
+      : 'beginner';
+    const contextObj = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
+    const historyRaw = Array.isArray(req.body?.history) ? req.body.history.slice(-10) : [];
+
+    if (!message) {
+      res.status(400).json({ error: 'Please type a question about the sky first.' });
+      return;
+    }
+
+    const systemInstruction = buildAstronomySystemInstruction(
+      level,
+      JSON.stringify(contextObj),
+      [
+        'For "What is that bright dot?", name the brightest visible planet or the Moon from the verified context and say which way to face.',
+        'For "When should I go outside?", give the best window tonight based strictly on supplied sunset, cloud cover, and moon data.',
+      ]
+    );
+
+    try {
+      const inputBlocks: Array<{
+        type: 'user_input' | 'model_output';
+        content: Array<{ type: 'text'; text: string }>;
+      }> = [];
+      for (const item of historyRaw) {
+        if (!item || typeof item.text !== 'string') continue;
+        const safeText = item.text.trim().slice(0, 1800);
+        if (!safeText) continue;
+        if (item.role === 'user') {
+          inputBlocks.push({ type: 'user_input', content: [{ type: 'text', text: safeText }] });
+        } else if (item.role === 'assistant') {
+          inputBlocks.push({ type: 'model_output', content: [{ type: 'text', text: safeText }] });
+        }
+      }
+      inputBlocks.push({ type: 'user_input', content: [{ type: 'text', text: message }] });
+
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: inputBlocks,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
+
+      const reply = interaction.output_text?.trim();
+      if (!reply) {
+        res.status(502).json({ error: 'Ask AI sent back an empty reply. Please try again.' });
+        return;
+      }
+
+      res.json({ reply, model: 'gemini-helium' });
+    } catch (err) {
+      const mapped = formatGeminiError(err, 'Unable to get an answer right now. Please try again.');
+      res.status(mapped.status).json(mapped.body);
+    }
+  });
+
+  // 3. Gemini AI Event Explanation
+  app.post('/api/ai/explain', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'The AI guide is not configured on the server yet. Please set GEMINI_API_KEY.',
+      });
+      return;
+    }
+
+    const event = req.body?.event && typeof req.body.event === 'object' ? req.body.event : null;
+    const locationContext = req.body?.location && typeof req.body.location === 'object' ? req.body.location : {};
+    const weatherContext = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
+    const level = ['beginner', 'intermediate', 'advanced'].includes(req.body?.explanationLevel)
+      ? req.body.explanationLevel
+      : 'beginner';
+
+    if (!event) {
+      res.status(400).json({ error: 'Event details are required to write an explanation.' });
+      return;
+    }
+
+    const systemInstruction = buildAstronomySystemInstruction(
+      level,
+      JSON.stringify({ event, location: locationContext, weather: weatherContext })
+    );
+
+    const prompt = [
+      'Write a short, clear, grounded explanation for the astronomical event in the provided context.',
+      'Do not alter or invent any dates, coordinates, magnitudes, or visibility flags.',
+      'If weather or local altitude is unavailable, state clearly that those conditions could not be confirmed.',
+    ].join(' ');
+
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                summary: { type: 'string', description: '2-3 sentence plain overview of the event.' },
+                whyItHappens: { type: 'string', description: 'Simple explanation of what causes this event.' },
+                scientificInterest: { type: 'string', description: 'Why astronomers find this event interesting.' },
+                observationAdvice: { type: 'string', description: 'Practical advice based ONLY on verified visibility/weather.' },
+                preparationChecklist: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '3 to 5 short practical preparation steps.',
+                },
+              },
+              required: ['summary', 'whyItHappens', 'scientificInterest', 'observationAdvice', 'preparationChecklist'],
+            },
+          },
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawText);
+      res.json({ explanation: parsed, model: 'gemini-helium' });
+    } catch (err) {
+      const mapped = formatGeminiError(err, 'Unable to load an explanation right now. Please try again.');
+      res.status(mapped.status).json(mapped.body);
+    }
+  });
+
+  // 4. Gemini AI Personalized Recommendations
+  app.post('/api/ai/recommend', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Personalized picks are unavailable because GEMINI_API_KEY is not set on the server.',
+      });
+      return;
+    }
+
+    const events = Array.isArray(req.body?.events) ? req.body.events.slice(0, 25) : [];
+    const preferences = req.body?.preferences && typeof req.body.preferences === 'object' ? req.body.preferences : {};
+    const weather = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
+    const savedEventIds = Array.isArray(req.body?.savedEventIds) ? req.body.savedEventIds.slice(0, 30) : [];
+    const viewedEventIds = Array.isArray(req.body?.viewedEventIds) ? req.body.viewedEventIds.slice(0, 30) : [];
+
+    if (events.length === 0) {
+      res.json({ recommendations: [] });
+      return;
+    }
+
+    const level = ['beginner', 'intermediate', 'advanced'].includes(preferences.explanationLevel)
+      ? preferences.explanationLevel
+      : 'beginner';
+
+    const systemInstruction = buildAstronomySystemInstruction(
+      level,
+      JSON.stringify({ events, preferences, weather, savedEventIds, viewedEventIds })
+    );
+
+    const prompt = [
+      'Select the 3 most relevant upcoming events from the provided events array for this user.',
+      'Use ONLY eventId values that exist verbatim in the provided events array.',
+      'Explain briefly why each event matches the user preferences or viewing opportunity.',
+      'Never invent weather for future dates.',
+    ].join(' ');
+
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                recommendations: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      eventId: { type: 'string' },
+                      headline: { type: 'string' },
+                      rationale: { type: 'string' },
+                      viewingNote: { type: 'string' },
+                    },
+                    required: ['eventId', 'headline', 'rationale', 'viewingNote'],
+                  },
+                },
+              },
+              required: ['recommendations'],
+            },
+          },
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim() || '{"recommendations":[]}';
+      const parsed = JSON.parse(rawText) as {
+        recommendations?: Array<{
+          eventId: string;
+          headline: string;
+          rationale: string;
+          viewingNote: string;
+        }>;
+      };
+      const validIds = new Set(events.map((e: { id?: string }) => e.id).filter(Boolean));
+      const verified = (parsed.recommendations ?? []).filter((r) => validIds.has(r.eventId)).slice(0, 3);
+      res.json({ recommendations: verified, model: 'gemini-helium' });
+    } catch (err) {
+      const mapped = formatGeminiError(err, 'Unable to load suggested events right now.');
+      res.status(mapped.status).json(mapped.body);
+    }
+  });
+
+  // 5. Gemini AI Birthday Sky 3-line factual description (strictly NO astrology or predictions)
+  app.post('/api/ai/birthday-sky', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'The AI story writer is not configured on the server yet. Please set GEMINI_API_KEY.',
+      });
+      return;
+    }
+
+    const city = clampString(req.body?.city, 120);
+    const localDateLabel = clampString(req.body?.localDateLabel, 120);
+    const moonPhaseName = clampString(req.body?.moonPhaseName, 60);
+    const moonIlluminationPct = parseFiniteNumber(req.body?.moonIlluminationPct, 0, 100);
+    const visiblePlanets = Array.isArray(req.body?.visiblePlanets)
+      ? req.body.visiblePlanets.slice(0, 8)
+      : [];
+    const brightestStars = Array.isArray(req.body?.brightestStars)
+      ? req.body.brightestStars.slice(0, 8)
+      : [];
+    const isDaytime = Boolean(req.body?.isDaytime);
+
+    if (!city || !localDateLabel || !moonPhaseName || moonIlluminationPct === null) {
+      res.status(400).json({
+        error: 'Date, time, city, and calculated Moon data are required.',
+      });
+      return;
+    }
+
+    const systemInstruction = buildAstronomySystemInstruction(
+      'beginner',
+      JSON.stringify({
+        city,
+        localDateLabel,
+        moonPhaseName,
+        moonIlluminationPct,
+        isDaytime,
+        visiblePlanetsAboveHorizon: visiblePlanets,
+        brightestStarsAboveHorizon: brightestStars,
+      }),
+      [
+        'Write EXACTLY 3 short, warm, vivid sentences describing ONLY the calculated sky facts provided above.',
+        'STRICTLY NO astrology, zodiac signs, horoscopes, personality traits, destiny, luck, or future predictions.',
+        'Mention the Moon phase and illumination %, plus only planets or stars actually present in visiblePlanetsAboveHorizon or brightestStarsAboveHorizon.',
+        'If no planets were above the horizon, say plainly that none of the bright planets were above the horizon at that exact moment.',
+        'If isDaytime is true, mention briefly that it was daylight so stars were hidden by sunlight, while remembering never to look directly at the Sun without ISO 12312-2 solar protection.',
+        'Return plain text only — no bullet points, no markdown headings, no asterisks.',
+      ]
+    );
+
+    const prompt =
+      'Write a 3-sentence factual description of what the sky looked like at this exact moment using ONLY the verified JSON above.';
+
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: prompt,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
+
+      const description = interaction.output_text?.trim();
+      if (!description) {
+        res.status(502).json({ error: 'Could not write a description right now. Please try again.' });
+        return;
+      }
+
+      res.json({ description, model: 'gemini-helium' });
+    } catch (err) {
+      const mapped = formatGeminiError(err, 'Could not write your Birthday Sky note right now.');
+      res.status(mapped.status).json(mapped.body);
+    }
+  });
+
+  // 6. Gemini AI Sky Quest short fact after completing a mission
+  app.post('/api/ai/quest-fact', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'AI facts are unavailable because GEMINI_API_KEY is not set on the server.',
+      });
+      return;
+    }
+
+    const objectName = clampString(req.body?.objectName, 60);
+    const objectType = clampString(req.body?.objectType, 30);
+    const constellation = clampString(req.body?.constellation, 60);
+    const missionTitle = clampString(req.body?.missionTitle, 100);
+    const whereToLook = clampString(req.body?.whereToLook, 100);
+
+    if (!objectName) {
+      res.status(400).json({ error: 'Object name is required for a mission fact.' });
+      return;
+    }
+
+    const systemInstruction = buildAstronomySystemInstruction(
+      'beginner',
+      JSON.stringify({
+        objectName,
+        objectType,
+        constellation,
+        missionTitle,
+        whereToLook,
+      }),
+      [
+        'Write 1 to 2 fun, accurate, beginner-friendly sentences congratulating the user on spotting this object and sharing one cool science fact about it.',
+        'Do not invent current weather, distances, or times not in the context.',
+        'Plain text only — no markdown, no bullets.',
+      ]
+    );
+
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: `Share a short, memorable astronomy fact about ${objectName}.`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
+
+      const fact = interaction.output_text?.trim();
+      if (!fact) {
+        res.status(502).json({ error: 'Could not load a science fact right now.' });
+        return;
+      }
+
+      res.json({ fact, model: 'gemini-helium' });
+    } catch (err) {
+      const mapped = formatGeminiError(err, 'Could not load a science fact right now.');
+      res.status(mapped.status).json(mapped.body);
+    }
+  });
+
+  // Catch-all for unknown /api routes
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  return app;
+}

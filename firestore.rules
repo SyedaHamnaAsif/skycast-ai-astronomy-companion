@@ -1,0 +1,191 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId && request.auth.token.email_verified == true;
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedStringList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'displayName', 'locationName', 'latitude', 'longitude', 'timezone',
+          'interests', 'preferredCategories', 'explanationLevel', 'remindersEnabled',
+          'reminderLeadMinutes', 'onboardingCompleted', 'viewedEventIds', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'displayName', 'locationName', 'latitude', 'longitude', 'timezone',
+          'interests', 'preferredCategories', 'explanationLevel', 'remindersEnabled',
+          'reminderLeadMinutes', 'onboardingCompleted', 'viewedEventIds', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && isStringBounded(data.displayName, 1, 80)
+        && isStringBounded(data.locationName, 1, 120)
+        && data.latitude is number && data.latitude >= -90 && data.latitude <= 90
+        && data.longitude is number && data.longitude >= -180 && data.longitude <= 180
+        && isStringBounded(data.timezone, 1, 64)
+        && isBoundedStringList(data.interests, 10)
+        && isBoundedStringList(data.preferredCategories, 10)
+        && data.explanationLevel in ['beginner', 'intermediate', 'advanced']
+        && data.remindersEnabled is bool
+        && data.reminderLeadMinutes is number && data.reminderLeadMinutes >= 0 && data.reminderLeadMinutes <= 10080
+        && data.onboardingCompleted is bool
+        && isBoundedStringList(data.viewedEventIds, 50)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedEvent(data, userId, eventId) {
+      return data.keys().hasAll([
+          'userId', 'eventId', 'eventName', 'category', 'eventDateIso', 'status',
+          'notes', 'equipment', 'observedRating', 'observedAtIso',
+          'reminderMinutesBefore', 'reminderFired', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'eventId', 'eventName', 'category', 'eventDateIso', 'status',
+          'notes', 'equipment', 'observedRating', 'observedAtIso',
+          'reminderMinutesBefore', 'reminderFired', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.eventId is string && data.eventId == eventId && isValidId(data.eventId)
+        && isStringBounded(data.eventName, 1, 160)
+        && isStringBounded(data.category, 1, 40)
+        && isStringBounded(data.eventDateIso, 1, 40)
+        && data.status in ['saved', 'planned', 'observed']
+        && isStringBounded(data.notes, 0, 2000)
+        && isStringBounded(data.equipment, 0, 300)
+        && data.observedRating is number && data.observedRating >= 0 && data.observedRating <= 5
+        && isStringBounded(data.observedAtIso, 0, 40)
+        && data.reminderMinutesBefore is number && data.reminderMinutesBefore >= -1 && data.reminderMinutesBefore <= 10080
+        && data.reminderFired is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'eventId', 'title', 'body', 'observedDateIso',
+          'skyCondition', 'locationName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'eventId', 'title', 'body', 'observedDateIso',
+          'skyCondition', 'locationName', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && isStringBounded(data.eventId, 0, 128)
+        && isStringBounded(data.title, 1, 140)
+        && isStringBounded(data.body, 1, 4000)
+        && isStringBounded(data.observedDateIso, 1, 40)
+        && isStringBounded(data.skyCondition, 0, 80)
+        && isStringBounded(data.locationName, 0, 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'locationName', 'latitude', 'longitude', 'timezone',
+          'interests', 'preferredCategories', 'explanationLevel', 'remindersEnabled',
+          'reminderLeadMinutes', 'onboardingCompleted', 'viewedEventIds', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      match /savedEvents/{eventId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(eventId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && resource.data.userId == request.auth.uid && request.auth.uid == userId;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidSavedEvent(incoming(), userId, eventId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && isValidSavedEvent(incoming(), userId, eventId)
+          && incoming().userId == existing().userId
+          && incoming().eventId == existing().eventId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'notes', 'equipment', 'observedRating', 'observedAtIso',
+            'reminderMinutesBefore', 'reminderFired', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(eventId);
+      }
+
+      match /journalEntries/{entryId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(entryId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && resource.data.userId == request.auth.uid && request.auth.uid == userId;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidJournalEntry(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidJournalEntry(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'eventId', 'title', 'body', 'observedDateIso', 'skyCondition', 'locationName', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(entryId);
+      }
+    }
+  }
+}
