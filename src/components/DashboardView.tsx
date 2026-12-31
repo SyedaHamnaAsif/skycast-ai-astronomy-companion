@@ -97,6 +97,7 @@ export function DashboardView({
   const [planLevel, setPlanLevel] = useState<ExplanationLevel>(prefs.explanationLevel);
   const [equipment, setEquipment] = useState<EquipmentChoice>('eyes');
   const [nightPlan, setNightPlan] = useState<NightPlan | null>(null);
+  const [planSource, setPlanSource] = useState<'ai' | 'fallback'>('ai');
   const [planLoading, setPlanLoading] = useState(false);
   const [planSlow, setPlanSlow] = useState(false);
   const [planError, setPlanError] = useState<string | null>(null);
@@ -243,92 +244,162 @@ export function DashboardView({
     setPlanSlow(false);
     setPlanError(null);
 
-    const slowTimer = window.setTimeout(() => setPlanSlow(true), 7000);
+    const slowTimer = window.setTimeout(() => setPlanSlow(true), 6000);
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 16500);
 
-    try {
-      const visibleStars = skyObjectsNow
-        .filter((o) => o.type === 'star' && o.altitudeDeg >= 10 && (o.magnitude ?? 99) <= 2.2)
+    const visibleObjects = [
+      ...(skyTonight.moonriseIso ||
+      skyObjectsNow.some((o) => o.id === 'moon' && o.altitudeDeg >= 0)
+        ? [
+            {
+              name: 'Moon',
+              type: 'moon',
+              whereToLook: (() => {
+                const m = skyObjectsNow.find((o) => o.id === 'moon');
+                return m && m.altitudeDeg >= 0
+                  ? describeWhereToLook(m.altitudeDeg, m.azimuthDeg)
+                  : skyTonight.moonriseIso
+                    ? `Rises around ${formatLocalTime(skyTonight.moonriseIso, prefs.timezone)}`
+                    : 'Check Sky Map';
+              })(),
+              bestTime: skyTonight.moonsetIso
+                ? `Until ${formatLocalTime(skyTonight.moonsetIso, prefs.timezone)}`
+                : 'Tonight',
+            },
+          ]
+        : []),
+      ...skyTonight.visiblePlanets
+        .filter((p) => p.isUpNow || p.riseIso)
+        .slice(0, 3)
+        .map((p) => ({
+          name: p.name,
+          type: 'planet',
+          whereToLook: p.isUpNow
+            ? describeWhereToLook(p.altitudeDeg, p.azimuthDeg)
+            : p.riseIso
+              ? `Rises around ${formatLocalTime(p.riseIso, prefs.timezone)}`
+              : 'Low on horizon',
+          bestTime: p.setIso
+            ? `Until ${formatLocalTime(p.setIso, prefs.timezone)}`
+            : 'After dark',
+        })),
+      ...skyObjectsNow
+        .filter((o) => o.type === 'star' && o.altitudeDeg >= 12 && (o.magnitude ?? 99) <= 1.8)
         .sort((a, b) => (a.magnitude ?? 99) - (b.magnitude ?? 99))
-        .slice(0, 8)
+        .slice(0, 2)
         .map((s) => ({
           name: s.name,
-          constellation: s.constellation,
+          type: 'star',
           whereToLook: describeWhereToLook(s.altitudeDeg, s.azimuthDeg),
-        }));
+          bestTime: 'After dark',
+        })),
+    ].slice(0, 6);
 
+    const sunsetLocal = skyTonight.sunsetIso
+      ? formatLocalTime(skyTonight.sunsetIso, prefs.timezone)
+      : null;
+
+    const buildLocalQuickPlan = (): NightPlan => {
+      const clouds = weather?.available && weather.current ? Math.round(weather.current.cloudCover) : null;
+      const temp = weather?.available && weather.current ? Math.round(weather.current.temperatureC) : null;
+      const verdict =
+        clouds !== null
+          ? clouds <= 25
+            ? `Clear skies likely in ${prefs.locationName}`
+            : clouds <= 60
+              ? `Partly cloudy tonight in ${prefs.locationName}`
+              : `Cloudy skies expected in ${prefs.locationName}`
+          : `Live weather unavailable for ${prefs.locationName}`;
+      const bestWindow = sunsetLocal ? `After ${sunsetLocal}` : 'Once fully dark tonight';
+      const weatherLine =
+        clouds !== null
+          ? `Cloud cover is currently ${clouds}%${temp !== null ? ` at ${temp}°C` : ''}.`
+          : 'Cloud cover could not be confirmed right now, so step out and check the sky first.';
+      const equipTip =
+        equipment === 'telescope'
+          ? 'Start with your lowest-power eyepiece to center it before zooming in.'
+          : equipment === 'binoculars'
+            ? 'Steady your elbows against a wall or railing for a calmer view.'
+            : 'No gear needed — let your eyes adjust to darkness for a few minutes.';
+
+      return {
+        verdict,
+        bestWindow,
+        summary: `${weatherLine} The Moon is a ${skyTonight.moonPhaseName} (${skyTonight.moonIlluminationPct}% lit).`,
+        stops: visibleObjects.slice(0, 3).map((obj) => ({
+          name: obj.name,
+          bestTime: obj.bestTime,
+          whereToLook: obj.whereToLook,
+          tip:
+            obj.type === 'moon'
+              ? `Currently ${skyTonight.moonPhaseName} (${skyTonight.moonIlluminationPct}% lit). ${equipTip}`
+              : equipTip,
+        })),
+        whatToBring: [
+          equipment === 'telescope'
+            ? 'Telescope & low-power eyepiece'
+            : equipment === 'binoculars'
+              ? 'Binoculars & strap'
+              : 'Warm jacket or blanket',
+          'Dim red light or low-brightness phone',
+          temp !== null && temp <= 12 ? 'Extra warm layers' : 'Water & light layer',
+        ],
+        safetyNote:
+          'Give your eyes 10–15 minutes to adjust to darkness, dress warmly, and never look directly at the Sun without certified ISO 12312-2 solar protection.',
+      };
+    };
+
+    try {
       const res = await fetch('/api/ai/plan-night', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          explanationLevel: planLevel,
-          equipment,
-          location: {
-            name: prefs.locationName,
-            latitude: prefs.latitude,
-            longitude: prefs.longitude,
-            timezone: prefs.timezone,
-          },
+          location: prefs.locationName,
           weather:
             weather?.available && weather.current
               ? {
                   available: true,
                   cloudCoverPct: weather.current.cloudCover,
                   temperatureC: weather.current.temperatureC,
-                  humidityPct: weather.current.humidity,
-                  windSpeedKmh: weather.current.windSpeedKmh,
-                  precipitationMm: weather.current.precipitationMm,
-                  visibilityKm: weather.current.visibilityKm,
                 }
               : {
                   available: false,
                   note: weather?.error ?? 'Live weather is unavailable right now.',
                 },
-          skyTonight: {
-            moonPhaseName: skyTonight.moonPhaseName,
-            moonIlluminationPct: skyTonight.moonIlluminationPct,
-            sunriseLocal: skyTonight.sunriseIso
-              ? formatLocalTime(skyTonight.sunriseIso, prefs.timezone)
-              : null,
-            sunsetLocal: skyTonight.sunsetIso
-              ? formatLocalTime(skyTonight.sunsetIso, prefs.timezone)
-              : null,
+          moon: {
+            phaseName: skyTonight.moonPhaseName,
+            illuminationPct: skyTonight.moonIlluminationPct,
+            sunsetLocal,
             moonriseLocal: skyTonight.moonriseIso
               ? formatLocalTime(skyTonight.moonriseIso, prefs.timezone)
               : null,
             moonsetLocal: skyTonight.moonsetIso
               ? formatLocalTime(skyTonight.moonsetIso, prefs.timezone)
               : null,
-            planets: skyTonight.visiblePlanets.map((p) => ({
-              name: p.name,
-              isUpNow: p.isUpNow,
-              whereToLook: describeWhereToLook(p.altitudeDeg, p.azimuthDeg),
-              riseLocal: p.riseIso ? formatLocalTime(p.riseIso, prefs.timezone) : null,
-              setLocal: p.setIso ? formatLocalTime(p.setIso, prefs.timezone) : null,
-            })),
           },
-          visibleStars,
+          visibleObjects,
+          explanationLevel: planLevel,
+          equipment,
         }),
       });
 
       const data = await res.json();
       if (!res.ok || !data.plan) {
-        throw new Error(data.error || 'Could not build your viewing plan right now.');
+        throw new Error(data.error || 'AI planner unavailable');
       }
       setNightPlan(data.plan as NightPlan);
+      setPlanSource(data.source === 'fallback' ? 'fallback' : 'ai');
       setPlanRenderKey((k) => k + 1);
       setShareState('idle');
       setShareError(null);
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        setPlanError('Planning took too long. Please check your connection and try again.');
-      } else {
-        setPlanError(
-          err instanceof Error ? err.message : 'Could not build your viewing plan right now.'
-        );
-      }
+    } catch {
+      setNightPlan(buildLocalQuickPlan());
+      setPlanSource('fallback');
+      setPlanRenderKey((k) => k + 1);
+      setShareState('idle');
+      setShareError(null);
     } finally {
       window.clearTimeout(slowTimer);
       window.clearTimeout(timeoutId);
@@ -751,6 +822,32 @@ export function DashboardView({
                 key={planRenderKey}
                 className="pt-7 border-t border-white/[0.1] space-y-8 animate-skycast-rise-in"
               >
+                {planSource === 'fallback' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#D4AF6A]/10 border border-[#D4AF6A]/40 px-4 py-3">
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-semibold text-[#F4D99B]">
+                        Quick plan (AI unavailable)
+                      </p>
+                      <p className="text-xs text-[#E4D5B0]">
+                        Built straight from your real location, weather, Moon, and sky data while AI is busy or slow.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handlePlanNight()}
+                      disabled={planLoading}
+                      className="inline-flex items-center gap-2 min-h-[38px] px-4 rounded-full bg-[#D4AF6A] hover:bg-[#E2BF7C] text-[#05070B] text-xs font-semibold transition-colors disabled:opacity-60"
+                    >
+                      {planLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>Try AI again</span>
+                    </button>
+                  </div>
+                ) : null}
+
                 <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
                   <div className="space-y-2 max-w-[65ch]">
                     <p className="inline-flex items-center gap-2 text-sm font-medium text-[#D4AF6A]">
@@ -988,13 +1085,13 @@ export function DashboardView({
               <span>Interactive 3D</span>
             </div>
             <h3 className="font-serif text-3xl text-white group-hover:text-[#D4AF6A] transition-colors">
-              3D Solar System
+              3D Night Sky
             </h3>
             <p className="text-sm text-[#A9B2C7] leading-relaxed">
-              Spin and zoom through the planets at their real current positions, then ask AI about any world.
+              Look around the real 3D stars, constellations, Milky Way, and planets above you — or switch to the 3D Solar System.
             </p>
             <span className="inline-flex items-center gap-1.5 text-sm font-medium text-[#E8ECF5] group-hover:text-[#D4AF6A] pt-1 transition-colors">
-              Explore in 3D <ArrowRight className="w-4 h-4" />
+              Enter 3D Sky <ArrowRight className="w-4 h-4" />
             </span>
           </button>
 

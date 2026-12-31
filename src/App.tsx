@@ -10,7 +10,7 @@ import { SkyMapView } from './components/SkyMapView';
 import { AssistantView } from './components/AssistantView';
 import { PlannerView } from './components/PlannerView';
 import { BirthdaySkyView } from './components/BirthdaySkyView';
-import { SolarSystemView } from './components/SolarSystemView';
+import { Space3DView } from './components/Space3DView';
 import { SettingsView } from './components/SettingsView';
 import { SaveSignInPrompt } from './components/SaveSignInPrompt';
 import { auth, googleProvider, testConnection } from './lib/firebase';
@@ -832,6 +832,11 @@ function SkycastApp() {
             initialFocusId={skyMapFocusId}
             onConsumeInitialFocus={() => setSkyMapFocusId(null)}
             geminiAvailable={integrations?.gemini !== false}
+            onOpen3DSky={(focusId) => {
+              setSkyMapFocusId(focusId ?? null);
+              setActivePage('solar-system');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         ) : null}
 
@@ -862,7 +867,11 @@ function SkycastApp() {
         ) : null}
 
         {activePage === 'solar-system' ? (
-          <SolarSystemView
+          <Space3DView
+            prefs={prefs}
+            initialMode="sky"
+            initialFocusId={skyMapFocusId}
+            onConsumeInitialFocus={() => setSkyMapFocusId(null)}
             onAskAssistant={(prompt) => {
               setAssistantInitialPrompt(prompt);
               setActivePage('assistant');

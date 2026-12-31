@@ -14,6 +14,7 @@ import {
 
 interface SolarSystemViewProps {
   onAskAssistant: (prompt: string) => void;
+  embedded?: boolean;
 }
 
 interface PlanetSpec {
@@ -173,7 +174,7 @@ function detectSoftwareGl(renderer: THREE.WebGLRenderer): boolean {
   }
 }
 
-export function SolarSystemView({ onAskAssistant }: SolarSystemViewProps) {
+export function SolarSystemView({ onAskAssistant, embedded = false }: SolarSystemViewProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
@@ -732,18 +733,22 @@ export function SolarSystemView({ onAskAssistant }: SolarSystemViewProps) {
   }, [planets]);
 
   return (
-    <div className="relative w-full min-h-[calc(100vh-64px)] bg-[#04060B] flex flex-col">
+    <div className={`relative w-full ${embedded ? 'flex-1' : 'min-h-[calc(100vh-64px)]'} bg-[#04060B] flex flex-col`}>
       {/* Header row (outside WebGL overlay) */}
-      <div className="max-w-[1400px] w-full mx-auto px-5 md:px-10 pt-7 pb-4 flex flex-wrap items-end justify-between gap-4">
+      <div className={`max-w-[1400px] w-full mx-auto px-5 md:px-10 ${embedded ? 'pb-4' : 'pt-7 pb-4'} flex flex-wrap items-end justify-between gap-4`}>
         <div>
-          <p className="text-[11px] font-medium uppercase tracking-[0.22em] text-[#D4AF6A]">
-            Live Planetary Positions · {formattedDate}
-          </p>
-          <h1 className="font-serif text-4xl md:text-5xl text-white mt-1.5 leading-tight">
-            3D Solar System
-          </h1>
-          <p className="text-sm text-[#A9B2C7] mt-1.5">
-            Drag to rotate, pinch or scroll to zoom, and tap any planet for facts.
+          {!embedded ? (
+            <>
+              <p className="text-[11px] font-medium uppercase tracking-[0.22em] text-[#D4AF6A]">
+                Live Planetary Positions · {formattedDate}
+              </p>
+              <h1 className="font-serif text-4xl md:text-5xl text-white mt-1.5 leading-tight">
+                3D Solar System
+              </h1>
+            </>
+          ) : null}
+          <p className="text-sm text-[#A9B2C7] mt-1">
+            {embedded ? `Live positions · ${formattedDate} · ` : ''}Drag to rotate, pinch or scroll to zoom, and tap any planet for facts.
           </p>
         </div>
 
@@ -754,9 +759,9 @@ export function SolarSystemView({ onAskAssistant }: SolarSystemViewProps) {
           <button
             type="button"
             onClick={handleResetView}
-            className="inline-flex items-center gap-2 min-h-[42px] px-4 rounded-full border border-white/[0.18] hover:border-[#D4AF6A] text-sm font-medium text-white transition-colors"
+            className="inline-flex items-center gap-2 min-h-[38px] px-3.5 rounded-full border border-white/[0.18] hover:border-[#D4AF6A] text-xs font-medium text-white transition-colors"
           >
-            <RotateCcw className="w-4 h-4 text-[#D4AF6A]" />
+            <RotateCcw className="w-3.5 h-3.5 text-[#D4AF6A]" />
             <span>Reset view</span>
           </button>
         </div>

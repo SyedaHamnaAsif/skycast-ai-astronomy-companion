@@ -22,7 +22,7 @@ interface TopNavProps {
 const ALL_NAV_ITEMS: Array<{ id: NavPage; label: string; shortLabel: string; icon: typeof Moon }> = [
   { id: 'dashboard', label: 'Tonight', shortLabel: 'Tonight', icon: Moon },
   { id: 'sky-map', label: 'Sky Map', shortLabel: 'Sky Map', icon: Compass },
-  { id: 'solar-system', label: 'Solar System', shortLabel: '3D', icon: Orbit },
+  { id: 'solar-system', label: '3D Sky', shortLabel: '3D Sky', icon: Orbit },
   { id: 'birthday-sky', label: 'Birthday Sky', shortLabel: 'Birthday', icon: Sparkles },
   { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: Calendar },
   { id: 'assistant', label: 'Ask AI', shortLabel: 'Ask AI', icon: MessageSquare },

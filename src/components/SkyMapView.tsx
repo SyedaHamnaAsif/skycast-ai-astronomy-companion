@@ -39,6 +39,7 @@ interface SkyMapViewProps {
   initialFocusId?: string | null;
   onConsumeInitialFocus?: () => void;
   geminiAvailable?: boolean;
+  onOpen3DSky?: (focusObjectId?: string) => void;
 }
 
 export function SkyMapView({
@@ -46,6 +47,7 @@ export function SkyMapView({
   initialFocusId = null,
   onConsumeInitialFocus,
   geminiAvailable = true,
+  onOpen3DSky,
 }: SkyMapViewProps) {
   const [hourOffset, setHourOffset] = useState(0);
   const [dayOffset, setDayOffset] = useState(0);
@@ -477,6 +479,16 @@ export function SkyMapView({
               {zoomed ? <Maximize2 className="w-4 h-4 text-[#B8B3E6]" /> : <RotateCcw className="w-4 h-4 text-[#B8B3E6]" />}
               <span>Reset view</span>
             </button>
+            {onOpen3DSky ? (
+              <button
+                type="button"
+                onClick={() => onOpen3DSky(selectedId ?? undefined)}
+                className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-full bg-[#D4AF6A] hover:bg-[#E2C282] text-sm font-semibold text-[#05070B] transition-colors"
+              >
+                <Compass className="w-4 h-4" />
+                <span>Open 3D Sky</span>
+              </button>
+            ) : null}
           </div>
         </div>
 

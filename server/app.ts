@@ -691,29 +691,183 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // 1. Gemini AI "Plan my night" viewing plan
-  app.post('/api/ai/plan-night', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'The AI planner is not configured on the server yet. Please set GEMINI_API_KEY.',
-      });
-      return;
+  // Deterministic quick plan built strictly from supplied real data when AI fails or takes > 15s
+  function buildQuickNightPlan(params: {
+    locationName: string;
+    weather: { available?: boolean; cloudCoverPct?: number | null; temperatureC?: number | null; note?: string };
+    moon: { phaseName: string; illuminationPct: number; sunsetLocal?: string | null; moonsetLocal?: string | null; moonriseLocal?: string | null };
+    visibleObjects: Array<{ name: string; type?: string; whereToLook: string; bestTime?: string }>;
+    equipment: 'eyes' | 'binoculars' | 'telescope';
+  }) {
+    const { locationName, weather, moon, visibleObjects, equipment } = params;
+    const clouds = typeof weather.cloudCoverPct === 'number' ? Math.round(weather.cloudCoverPct) : null;
+    const temp = typeof weather.temperatureC === 'number' ? Math.round(weather.temperatureC) : null;
+
+    let verdict = 'Quick plan from tonight’s sky data';
+    if (weather.available && clouds !== null) {
+      if (clouds <= 25) verdict = `Clear skies likely in ${locationName}`;
+      else if (clouds <= 60) verdict = `Partly cloudy tonight in ${locationName}`;
+      else verdict = `Cloudy skies expected in ${locationName}`;
+    } else {
+      verdict = `Live weather unavailable for ${locationName}`;
     }
 
+    const bestWindow = moon.sunsetLocal
+      ? `After ${moon.sunsetLocal}`
+      : 'Once the sky is fully dark tonight';
+
+    const weatherLine =
+      weather.available && clouds !== null
+        ? `Cloud cover is currently ${clouds}%${temp !== null ? ` at ${temp}°C` : ''}.`
+        : 'Cloud cover could not be confirmed right now, so step out and check the sky first.';
+
+    const equipTip =
+      equipment === 'telescope'
+        ? 'Start at your lowest-power eyepiece to center it before zooming in.'
+        : equipment === 'binoculars'
+          ? 'Brace your elbows or rest against a wall to keep binoculars steady.'
+          : 'No gear needed — just let your eyes adjust to the dark for a few minutes.';
+
+    const stops = visibleObjects.slice(0, 3).map((obj) => ({
+      name: obj.name,
+      bestTime: obj.bestTime || bestWindow,
+      whereToLook: obj.whereToLook || 'Check the Sky Map for its exact direction',
+      tip:
+        obj.name.toLowerCase().includes('moon')
+          ? `Currently ${moon.phaseName} (${moon.illuminationPct}% lit). ${equipTip}`
+          : equipTip,
+    }));
+
+    const whatToBring = [
+      equipment === 'telescope' ? 'Telescope & low-power eyepiece' : equipment === 'binoculars' ? 'Binoculars & strap' : 'Warm jacket or blanket',
+      'Dim red flashlight or low-brightness phone',
+      temp !== null && temp <= 12 ? 'Extra warm layers' : 'Light layer & water',
+    ];
+
+    return {
+      verdict,
+      bestWindow,
+      summary: `${weatherLine} The Moon is a ${moon.phaseName} (${moon.illuminationPct}% lit).`,
+      stops,
+      whatToBring,
+      safetyNote:
+        'Give your eyes 10–15 minutes to adjust to darkness, dress for the temperature, and never look directly at the Sun without certified ISO 12312-2 solar protection.',
+    };
+  }
+
+  // 1. Gemini AI "Plan my night" viewing plan (fast gemini-3.5-flash-lite + 15s fallback)
+  app.post('/api/ai/plan-night', async (req: Request, res: Response) => {
+    const startMs = Date.now();
     const level = ['beginner', 'intermediate', 'advanced'].includes(req.body?.explanationLevel)
       ? req.body.explanationLevel
       : 'beginner';
-    const equipment = ['eyes', 'binoculars', 'telescope'].includes(req.body?.equipment)
+    const equipment: 'eyes' | 'binoculars' | 'telescope' = ['eyes', 'binoculars', 'telescope'].includes(
+      req.body?.equipment
+    )
       ? req.body.equipment
       : 'eyes';
-    const location = req.body?.location && typeof req.body.location === 'object' ? req.body.location : null;
-    const weather = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : { available: false };
-    const skyTonight = req.body?.skyTonight && typeof req.body.skyTonight === 'object' ? req.body.skyTonight : null;
-    const visibleStars = Array.isArray(req.body?.visibleStars) ? req.body.visibleStars.slice(0, 12) : [];
 
-    if (!location || !skyTonight) {
-      res.status(400).json({ error: 'Location and current sky data are required to plan your night.' });
+    // Accept lean payload (location name, weather, moon, visibleObjects) and stay compatible with older callers
+    const rawLocation = req.body?.location;
+    const locationName =
+      typeof rawLocation === 'string'
+        ? clampString(rawLocation, 120)
+        : rawLocation && typeof rawLocation === 'object'
+          ? clampString(rawLocation.name, 120)
+          : '';
+
+    const rawWeather = req.body?.weather && typeof req.body.weather === 'object' ? req.body.weather : {};
+    const weather = {
+      available: Boolean(rawWeather.available),
+      cloudCoverPct:
+        typeof rawWeather.cloudCoverPct === 'number'
+          ? rawWeather.cloudCoverPct
+          : typeof rawWeather.cloudCover === 'number'
+            ? rawWeather.cloudCover
+            : null,
+      temperatureC: typeof rawWeather.temperatureC === 'number' ? rawWeather.temperatureC : null,
+      note: typeof rawWeather.note === 'string' ? clampString(rawWeather.note, 140) : undefined,
+    };
+
+    const rawMoon =
+      req.body?.moon && typeof req.body.moon === 'object'
+        ? req.body.moon
+        : req.body?.skyTonight && typeof req.body.skyTonight === 'object'
+          ? req.body.skyTonight
+          : null;
+
+    if (!locationName || !rawMoon || typeof rawMoon.moonPhaseName !== 'string' && typeof rawMoon.phaseName !== 'string') {
+      res.status(400).json({ error: 'Location and current moon data are required to plan your night.' });
+      return;
+    }
+
+    const moon = {
+      phaseName: clampString(rawMoon.phaseName ?? rawMoon.moonPhaseName, 50),
+      illuminationPct: Math.round(
+        Number.isFinite(Number(rawMoon.illuminationPct ?? rawMoon.moonIlluminationPct))
+          ? Number(rawMoon.illuminationPct ?? rawMoon.moonIlluminationPct)
+          : 0
+      ),
+      sunsetLocal: typeof rawMoon.sunsetLocal === 'string' ? clampString(rawMoon.sunsetLocal, 24) : null,
+      moonriseLocal: typeof rawMoon.moonriseLocal === 'string' ? clampString(rawMoon.moonriseLocal, 24) : null,
+      moonsetLocal: typeof rawMoon.moonsetLocal === 'string' ? clampString(rawMoon.moonsetLocal, 24) : null,
+    };
+
+    let visibleObjects: Array<{ name: string; type?: string; whereToLook: string; bestTime?: string }> = [];
+    if (Array.isArray(req.body?.visibleObjects)) {
+      visibleObjects = req.body.visibleObjects
+        .slice(0, 6)
+        .filter((o: unknown): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
+        .map((o: Record<string, unknown>) => ({
+          name: clampString(o.name, 48),
+          type: typeof o.type === 'string' ? clampString(o.type, 20) : undefined,
+          whereToLook: clampString(o.whereToLook, 64),
+          bestTime: typeof o.bestTime === 'string' ? clampString(o.bestTime, 40) : undefined,
+        }))
+        .filter((o: { name: string; whereToLook: string }) => Boolean(o.name));
+    } else if (req.body?.skyTonight && typeof req.body.skyTonight === 'object') {
+      const legacyPlanets = Array.isArray(req.body.skyTonight.planets) ? req.body.skyTonight.planets : [];
+      const legacyStars = Array.isArray(req.body.visibleStars) ? req.body.visibleStars : [];
+      visibleObjects = [
+        ...legacyPlanets
+          .filter((p: { isUpNow?: boolean }) => p?.isUpNow)
+          .slice(0, 3)
+          .map((p: { name?: string; whereToLook?: string; setLocal?: string | null }) => ({
+            name: clampString(p.name, 40),
+            type: 'planet',
+            whereToLook: clampString(p.whereToLook, 60),
+            bestTime: p.setLocal ? `Until ${clampString(p.setLocal, 20)}` : 'Tonight',
+          })),
+        ...legacyStars.slice(0, 2).map((s: { name?: string; whereToLook?: string }) => ({
+          name: clampString(s.name, 40),
+          type: 'star',
+          whereToLook: clampString(s.whereToLook, 60),
+          bestTime: 'After dark',
+        })),
+      ];
+    }
+
+    const buildFallback = (reason: 'timeout' | 'unavailable', errorMsg: string) => {
+      const elapsedMs = Date.now() - startMs;
+      console.info(`[plan-night] fallback (${reason}) after ${elapsedMs}ms: ${errorMsg}`);
+      return {
+        plan: buildQuickNightPlan({
+          locationName,
+          weather,
+          moon,
+          visibleObjects,
+          equipment,
+        }),
+        source: 'fallback' as const,
+        reason,
+        error: errorMsg,
+        elapsedMs,
+      };
+    };
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.json(buildFallback('unavailable', 'GEMINI_API_KEY is not configured on the server.'));
       return;
     }
 
@@ -721,92 +875,117 @@ export function createApiApp(): express.Express {
       equipment === 'telescope'
         ? 'a backyard telescope'
         : equipment === 'binoculars'
-          ? 'a pair of binoculars'
-          : 'naked eyes only (no binoculars or telescope)';
+          ? 'binoculars'
+          : 'naked eyes only';
+
+    const compactContext = {
+      location: locationName,
+      weather,
+      moon,
+      visibleObjects,
+      experienceLevel: level,
+      equipment: equipmentDescription,
+    };
 
     const systemInstruction = buildAstronomySystemInstruction(
       level,
-      JSON.stringify({
-        location,
-        weather,
-        skyTonight,
-        visibleStars,
-        userExperienceLevel: level,
-        userEquipment: equipmentDescription,
-      }),
+      JSON.stringify(compactContext),
       [
-        `Tailor every viewing tip specifically for someone using ${equipmentDescription}.`,
-        'Only include objects present in the verified skyTonight.planets, Moon, or visibleStars context.',
-        'If live weather is unavailable (weather.available === false), clearly state that cloud cover could not be confirmed.',
-        'Include a brief, practical safetyNote mentioning dark adaptation, dressing warmly, and never looking directly at the Sun without certified ISO 12312-2 solar protection.',
+        'Write a SHORT stargazing plan: MAXIMUM 3 stops, with ONE short sentence per stop tip.',
+        'Use ONLY objects from visibleObjects or the Moon in the context above.',
+        `Tailor tips strictly to ${equipmentDescription}.`,
+        'If weather.available is false, clearly state cloud cover could not be confirmed.',
+        'Include a one-sentence safetyNote mentioning never looking at the Sun without ISO 12312-2 protection.',
       ]
     );
 
     const prompt =
-      'Write a simple, practical step-by-step viewing plan for tonight using ONLY the supplied verified data. Return valid JSON matching the requested schema.';
+      'Create a concise viewing plan for tonight (max 3 stops, 1 sentence per stop tip) using ONLY the verified data above. Return JSON matching the schema.';
 
     try {
       const interaction = await withTimeout(
         ai.interactions.create({
-          model: 'gemini-helium',
+          model: 'gemini-3.5-flash-lite',
           system_instruction: systemInstruction,
           input: prompt,
-          generation_config: { thinking_level: 'low' },
+          generation_config: { thinking_level: 'minimal' },
           response_format: {
             type: 'text',
             mime_type: 'application/json',
             schema: {
               type: 'object',
               properties: {
-                verdict: {
-                  type: 'string',
-                  description: 'Short verdict headline based on supplied weather and moon data.',
-                },
-                bestWindow: {
-                  type: 'string',
-                  description: 'Best time window to step outside tonight using supplied sunset/rise/set data.',
-                },
-                summary: {
-                  type: 'string',
-                  description: '2-3 plain sentences explaining tonight’s plan for the user’s equipment and level.',
-                },
+                verdict: { type: 'string', description: 'Short 4-8 word headline.' },
+                bestWindow: { type: 'string', description: 'Brief time window tonight.' },
+                summary: { type: 'string', description: '1-2 short plain sentences.' },
                 stops: {
                   type: 'array',
+                  maxItems: 3,
                   items: {
                     type: 'object',
                     properties: {
                       name: { type: 'string' },
                       bestTime: { type: 'string' },
                       whereToLook: { type: 'string' },
-                      tip: { type: 'string' },
+                      tip: { type: 'string', description: 'Exactly one short sentence.' },
                     },
                     required: ['name', 'bestTime', 'whereToLook', 'tip'],
                   },
-                  description: 'Up to 4 recommended sights in order of what to look at first.',
+                  description: 'Maximum 3 sights from visibleObjects or the Moon.',
                 },
                 whatToBring: {
                   type: 'array',
+                  maxItems: 3,
                   items: { type: 'string' },
-                  description: '3 to 4 simple items to bring outside.',
                 },
-                safetyNote: {
-                  type: 'string',
-                  description: 'One brief safety reminder including never looking at the Sun without certified solar protection.',
-                },
+                safetyNote: { type: 'string', description: 'One short safety sentence.' },
               },
               required: ['verdict', 'bestWindow', 'summary', 'stops', 'whatToBring', 'safetyNote'],
             },
           },
           store: false,
-        })
+        }),
+        15000
       );
 
       const rawText = interaction.output_text?.trim() || '{}';
-      const parsed = JSON.parse(rawText);
-      res.json({ plan: parsed, model: 'gemini-helium' });
+      const parsed = JSON.parse(rawText) as {
+        verdict?: string;
+        bestWindow?: string;
+        summary?: string;
+        stops?: Array<{ name: string; bestTime: string; whereToLook: string; tip: string }>;
+        whatToBring?: string[];
+        safetyNote?: string;
+      };
+
+      const cleanPlan = {
+        verdict: parsed.verdict?.trim() || `Tonight’s plan for ${locationName}`,
+        bestWindow:
+          parsed.bestWindow?.trim() ||
+          (moon.sunsetLocal ? `After ${moon.sunsetLocal}` : 'After dark'),
+        summary: parsed.summary?.trim() || '',
+        stops: Array.isArray(parsed.stops) ? parsed.stops.slice(0, 3) : [],
+        whatToBring: Array.isArray(parsed.whatToBring) ? parsed.whatToBring.slice(0, 3) : [],
+        safetyNote:
+          parsed.safetyNote?.trim() ||
+          'Dress warmly, let your eyes adjust to the dark, and never look directly at the Sun without certified ISO 12312-2 solar protection.',
+      };
+
+      const elapsedMs = Date.now() - startMs;
+      console.info(`[plan-night] ai (gemini-3.5-flash-lite) ok in ${elapsedMs}ms`);
+      res.json({ plan: cleanPlan, source: 'ai', model: 'gemini-3.5-flash-lite', elapsedMs });
     } catch (err) {
-      const mapped = formatGeminiError(err, 'Could not build your viewing plan right now. Please try again.');
-      res.status(mapped.status).json(mapped.body);
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout = msg === 'AI_TIMEOUT';
+      console.info(`[plan-night] switching to quick plan after ${Date.now() - startMs}ms (${isTimeout ? 'timeout' : msg.slice(0, 120)})`);
+      res.json(
+        buildFallback(
+          isTimeout ? 'timeout' : 'unavailable',
+          isTimeout
+            ? 'AI took longer than 15 seconds to respond.'
+            : 'AI planner could not be reached right now.'
+        )
+      );
     }
   });
 
